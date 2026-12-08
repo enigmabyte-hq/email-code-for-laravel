@@ -1,0 +1,379 @@
+//! The test application, and a reference model of the challenge lifecycle with a runner that plays
+//! the same random steps against the model and the real service and fails on the first step
+//! where they disagree.
+//!
+//! The model is written for clarity, not speed, and shares no logic with the crate: it restates
+//! the rules from the README in the plainest way it can.
+
+#![allow(dead_code)]
+
+use std::collections::BTreeMap;
+
+use email_code_for_laravel::{
+    Email, EmailCodeConfig, EmailCodeServiceProvider, EmailCodes, Issue, Purpose, Rejection, Verdict,
+};
+use laravel::foundation::ApplicationBuilder;
+use laravel::testing::prelude::*;
+use proptest::prelude::*;
+
+/// The application under test. It uses SQLite unless `DATABASE_URL` names another database, which
+/// is how CI runs the same tests on PostgreSQL, MySQL and MariaDB.
+///
+/// Each test gets a SQLite file of its own, named after the test's thread. SQLite allows one
+/// writer per file, and tests that build many applications would otherwise make the tests beside
+/// them wait on its lock until they time out.
+pub fn configure() -> ApplicationBuilder {
+    let thread = std::thread::current();
+    let test: String = thread
+        .name()
+        .unwrap_or("main")
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    let sqlite = format!(
+        "sqlite://{}/target/tests-{test}.sqlite?mode=rwc",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let database = std::env::var("DATABASE_URL").unwrap_or(sqlite);
+
+    Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_env("DATABASE_URL", database)
+        .with_providers(|providers| {
+            providers.add(EmailCodeServiceProvider);
+        })
+        .refresh_database()
+}
+
+pub fn create() -> Application {
+    configure().create()
+}
+
+pub fn seconds_now() -> i64 {
+    laravel::now().timestamp().as_second()
+}
+
+const EMAILS: [&str; 2] = ["ada@example.test", "grace@example.test"];
+const PURPOSES: [&str; 2] = ["sign-in", "delete-account"];
+
+/// An address and purpose, as indexes into the lists above.
+type Slot = (usize, usize);
+
+#[derive(Clone, Debug)]
+pub enum Step {
+    Issue(Slot),
+    /// Type the code from the newest email.
+    RightCode(Slot),
+    /// Type a code that differs from the newest email's in one character.
+    WrongCode(Slot),
+    /// Type something that isn't shaped like a code.
+    Gibberish(Slot),
+    /// Type the code from an earlier email.
+    OlderCode(Slot),
+    /// Type the newest code sent to `from`, as if it were for `at`.
+    SomeoneElsesCode {
+        at: Slot,
+        from: Slot,
+    },
+    /// Open the newest email's link.
+    RightLink(Slot),
+    /// Open the link from an earlier email.
+    OlderLink(Slot),
+    /// Open a link that was never issued.
+    UnknownLink,
+    Wait(i64),
+    Purge,
+}
+
+fn slot() -> impl Strategy<Value = Slot> {
+    (0..EMAILS.len(), 0..PURPOSES.len())
+}
+
+pub fn steps() -> impl Strategy<Value = Vec<Step>> {
+    let step = prop_oneof![
+        4 => slot().prop_map(Step::Issue),
+        3 => slot().prop_map(Step::RightCode),
+        4 => slot().prop_map(Step::WrongCode),
+        1 => slot().prop_map(Step::Gibberish),
+        1 => slot().prop_map(Step::OlderCode),
+        1 => (slot(), slot()).prop_map(|(at, from)| Step::SomeoneElsesCode { at, from }),
+        2 => slot().prop_map(Step::RightLink),
+        1 => slot().prop_map(Step::OlderLink),
+        1 => Just(Step::UnknownLink),
+        4 => (1_i64..=400).prop_map(Step::Wait),
+        1 => Just(Step::Purge),
+    ];
+
+    prop::collection::vec(step, 1..60)
+}
+
+/// Settings to play under. The send limits are off: they belong to the framework's rate limiter,
+/// and `tests/package.rs` checks that they are applied.
+pub fn settings() -> impl Strategy<Value = EmailCodeConfig> {
+    (2_u32..=4, 60_u32..=600, any::<bool>(), any::<bool>()).prop_map(|(max_attempts, ttl, links, each_secret_once)| {
+        EmailCodeConfig {
+            code_length: 6,
+            alphabet: email_code_for_laravel::DEFAULT_ALPHABET.to_owned(),
+            ttl,
+            max_attempts,
+            links,
+            each_secret_once,
+            send_cooldown: 0,
+            sends_per_hour: 0,
+            transaction_attempts: 5,
+            prune: true,
+        }
+    })
+}
+
+/// What a step did, in terms the model and the service can be compared on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Outcome {
+    Sent,
+    Accepted(Slot),
+    Rejected(Rejection),
+    Purged(u64),
+    Waited,
+}
+
+/// The newest challenge for a slot, as the model understands it.
+#[derive(Debug)]
+struct Newest {
+    code: String,
+    link: Option<String>,
+    expires_at: i64,
+    attempts: u32,
+    code_open: bool,
+    link_open: bool,
+}
+
+#[derive(Debug, Default)]
+struct Inbox {
+    /// When each challenge still in the table expires, the newest last.
+    expiries: Vec<i64>,
+    newest: Option<Newest>,
+    older_codes: Vec<String>,
+    older_links: Vec<String>,
+}
+
+#[derive(Debug)]
+struct Model {
+    settings: EmailCodeConfig,
+    inboxes: BTreeMap<Slot, Inbox>,
+}
+
+impl Model {
+    fn sent(&mut self, slot: Slot, now: i64, code: String, link: Option<String>) {
+        let expires_at = now + i64::from(self.settings.ttl);
+        let inbox = self.inboxes.entry(slot).or_default();
+
+        if let Some(replaced) = inbox.newest.take() {
+            inbox.older_codes.push(replaced.code);
+            inbox.older_links.extend(replaced.link);
+        }
+        inbox.expiries.push(expires_at);
+        inbox.newest = Some(Newest {
+            code,
+            link,
+            expires_at,
+            attempts: 0,
+            code_open: true,
+            link_open: true,
+        });
+    }
+
+    fn type_code(&mut self, slot: Slot, now: i64, typed: &str) -> Outcome {
+        let (max, once) = (self.settings.max_attempts, !self.settings.each_secret_once);
+        let Some(newest) = self.inboxes.get_mut(&slot).and_then(|inbox| inbox.newest.as_mut()) else {
+            return Outcome::Rejected(Rejection::NoChallenge);
+        };
+
+        if newest.attempts >= max {
+            return Outcome::Rejected(Rejection::LockedOut);
+        }
+        if !newest.code_open {
+            return Outcome::Rejected(Rejection::AlreadyUsed);
+        }
+        if newest.expires_at <= now {
+            return Outcome::Rejected(Rejection::Expired);
+        }
+
+        newest.attempts += 1;
+
+        if typed.eq_ignore_ascii_case(&newest.code) {
+            newest.code_open = false;
+            newest.link_open &= !once;
+            return Outcome::Accepted(slot);
+        }
+        if newest.attempts >= max {
+            newest.code_open = false;
+            newest.link_open = false;
+        }
+
+        Outcome::Rejected(Rejection::Wrong)
+    }
+
+    fn open_link(&mut self, now: i64, link: &str) -> Outcome {
+        let once = !self.settings.each_secret_once;
+
+        for (&slot, inbox) in &mut self.inboxes {
+            let Some(newest) = inbox.newest.as_mut() else { continue };
+            if newest.link.as_deref() == Some(link) && newest.link_open && newest.expires_at > now {
+                newest.link_open = false;
+                newest.code_open &= !once;
+                return Outcome::Accepted(slot);
+            }
+        }
+
+        Outcome::Rejected(Rejection::Wrong)
+    }
+
+    fn purge(&mut self, now: i64) -> Outcome {
+        let mut purged = 0;
+
+        for inbox in self.inboxes.values_mut() {
+            let held = inbox.expiries.len();
+            inbox.expiries.retain(|&expires_at| expires_at > now);
+            purged += (held - inbox.expiries.len()) as u64;
+            if inbox.newest.as_ref().is_some_and(|newest| newest.expires_at <= now) {
+                inbox.newest = None;
+            }
+        }
+
+        Outcome::Purged(purged)
+    }
+
+    fn newest_code(&self, slot: Slot) -> Option<String> {
+        self.inboxes
+            .get(&slot)?
+            .newest
+            .as_ref()
+            .map(|newest| newest.code.clone())
+    }
+}
+
+fn address(slot: Slot) -> (Email, Purpose) {
+    (
+        Email::parse(EMAILS[slot.0]).unwrap(),
+        Purpose::new(PURPOSES[slot.1]).unwrap(),
+    )
+}
+
+/// A code one character away from `code`, or a fixed code when there is none to be near.
+fn near_miss(code: Option<&str>, settings: &EmailCodeConfig) -> String {
+    let Some(code) = code else { return "AAAAAA".to_owned() };
+    let alphabet = settings.alphabet.as_bytes();
+    let mut typed = code.as_bytes().to_vec();
+    let at = alphabet.iter().position(|&c| c == typed[0]).unwrap();
+    typed[0] = alphabet[(at + 1) % alphabet.len()];
+
+    String::from_utf8(typed).unwrap()
+}
+
+fn verdict(verdict: Verdict) -> Outcome {
+    match verdict {
+        Verdict::Accepted { email, purpose } => Outcome::Accepted((
+            EMAILS.iter().position(|known| *known == email.as_str()).unwrap(),
+            PURPOSES.iter().position(|known| *known == purpose.as_str()).unwrap(),
+        )),
+        Verdict::Rejected(reason) => Outcome::Rejected(reason),
+    }
+}
+
+/// Plays `steps` against the service and the model, starting from an empty table. Call it inside
+/// the application, with its clock frozen.
+#[allow(clippy::too_many_lines)]
+pub async fn play(app: &Application, codes: &EmailCodes, steps: &[Step]) -> Result<(), String> {
+    let settings = codes.config().clone();
+    let mut model = Model {
+        settings: settings.clone(),
+        inboxes: BTreeMap::new(),
+    };
+    let failed = |error: laravel::Error| format!("the service failed: {error:?}");
+    let start = seconds_now();
+
+    for (index, step) in steps.iter().enumerate() {
+        let now = seconds_now();
+        let typed_code = async |model: &mut Model, slot: Slot, typed: String| {
+            let (email, purpose) = address(slot);
+            let actual = verdict(codes.verify_code(&email, &purpose, &typed).await.map_err(failed)?);
+
+            Ok::<_, String>((model.type_code(slot, now, &typed), actual))
+        };
+        let opened_link = async |model: &mut Model, token: String| {
+            let actual = verdict(codes.verify_link(&token).await.map_err(failed)?);
+
+            Ok::<_, String>((model.open_link(now, &token), actual))
+        };
+
+        let (expected, actual) = match step {
+            Step::Issue(slot) => {
+                let (email, purpose) = address(*slot);
+                let Issue::Sent(challenge) = codes.issue(&email, &purpose).await.map_err(failed)? else {
+                    return Err(format!("step {index}: throttled although the send limits are off"));
+                };
+                if challenge.link.is_some() != settings.links {
+                    return Err(format!("step {index}: a link was issued against the settings"));
+                }
+                if challenge.expires_at.as_second() != now + i64::from(settings.ttl) {
+                    return Err(format!("step {index}: the challenge expires at the wrong time"));
+                }
+                let link = challenge.link.as_ref().map(|link| link.expose().to_owned());
+                model.sent(*slot, now, challenge.code.expose().to_owned(), link);
+
+                (Outcome::Sent, Outcome::Sent)
+            }
+            Step::RightCode(slot) => {
+                let typed = model
+                    .newest_code(*slot)
+                    .map_or("AAAAAA".to_owned(), |code| code.to_lowercase());
+                typed_code(&mut model, *slot, typed).await?
+            }
+            Step::WrongCode(slot) => {
+                let typed = near_miss(model.newest_code(*slot).as_deref(), &settings);
+                typed_code(&mut model, *slot, typed).await?
+            }
+            Step::Gibberish(slot) => typed_code(&mut model, *slot, "not a code!".to_owned()).await?,
+            Step::OlderCode(slot) => {
+                let older = model
+                    .inboxes
+                    .get(slot)
+                    .and_then(|inbox| inbox.older_codes.last().cloned());
+                typed_code(&mut model, *slot, older.unwrap_or("BBBBBB".to_owned())).await?
+            }
+            Step::SomeoneElsesCode { at, from } => {
+                let typed = model.newest_code(*from).unwrap_or("CCCCCC".to_owned());
+                typed_code(&mut model, *at, typed).await?
+            }
+            Step::RightLink(slot) => {
+                let link = model
+                    .inboxes
+                    .get(slot)
+                    .and_then(|inbox| inbox.newest.as_ref()?.link.clone());
+                opened_link(&mut model, link.unwrap_or("f".repeat(43))).await?
+            }
+            Step::OlderLink(slot) => {
+                let link = model
+                    .inboxes
+                    .get(slot)
+                    .and_then(|inbox| inbox.older_links.last().cloned());
+                opened_link(&mut model, link.unwrap_or("e".repeat(43))).await?
+            }
+            Step::UnknownLink => opened_link(&mut model, "0".repeat(43)).await?,
+            Step::Wait(seconds) => {
+                app.travel(seconds.seconds());
+                (Outcome::Waited, Outcome::Waited)
+            }
+            Step::Purge => (model.purge(now), Outcome::Purged(codes.purge().await.map_err(failed)?)),
+        };
+
+        if expected != actual {
+            return Err(format!(
+                "step {index} ({step:?}) at +{}s: the model expects {expected:?} but the service gave {actual:?}",
+                now - start
+            ));
+        }
+    }
+
+    Ok(())
+}

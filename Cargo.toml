@@ -1,0 +1,36 @@
+[package]
+name = "email-code-for-laravel"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+description = "Passwordless sign-in by emailed one-time code or magic link, for Laravel for Rust."
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/enigmabyte-hq/email-code-for-laravel"
+readme = "README.md"
+keywords = ["laravel", "authentication", "passwordless", "otp", "magic-link"]
+categories = ["authentication", "web-programming"]
+include = ["src/**", "database/migrations/**", "build.rs", "Cargo.toml", "README.md", "SECURITY.md", "LICENSE-MIT", "LICENSE-APACHE", "NOTICE"]
+
+[dependencies]
+laravel-rust = { version = "0.2", default-features = false, features = ["database"] }
+# Laravel for Rust has no public keyed hash, so HMAC comes from the crates it uses itself.
+hmac = "0.13"
+sha2 = "0.11"
+subtle = "2.6"
+thiserror = "2"
+zeroize = { version = "1.8", features = ["derive"] }
+
+[dev-dependencies]
+# A package has no database driver of its own. The tests bring every driver, and choose by DATABASE_URL.
+laravel-rust = { version = "0.2", default-features = false, features = ["database-sqlite", "database-postgres", "database-mysql"] }
+proptest = "1"
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
