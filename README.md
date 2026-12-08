@@ -24,20 +24,22 @@ The crate makes codes and links, remembers them safely, and decides whether one 
 
 Your application keeps the parts that are specific to it: the pages, the email, finding or creating the account, and starting the session.
 
-## Security properties
+## Security design
 
-- **Nothing redeemable is stored.** The database holds an HMAC-SHA-256 of each code and link token, under a key derived from `APP_KEY`. A copy of the database alone can't reveal a code or confirm a guess. Hashes are cleared as soon as the code is used, replaced or locked out.
-- **Codes can't be guessed.** By default a code is 6 characters from 31 (no `0`/`O` or `1`/`I`/`L`), valid for 15 minutes, and burned after 5 wrong tries: about a 1 in 177 million chance for a guesser. The application **refuses to boot** with settings that give a guesser better than 1 in a million, so a 6-digit numeric code is rejected, with the length that would pass.
-- **Attempts are counted under a row lock.** The newest challenge is locked while a guess is checked and counted, so racing requests are handled one at a time and can't get extra guesses.
-- **Single use.** Redeeming happens under the same lock; of two requests with the same code, exactly one wins. A new email closes the previous one.
-- **Bound to the address and purpose.** A code only works for the email it was sent to and for the purpose it was issued for (sign-in, account deletion, and so on).
-- **Send limits.** One address can be sent a new code 30 seconds after the last one, and about 5 an hour. These use Laravel's own rate limiter, so they live in your cache store.
-- **Look-alike addresses stay apart.** Rows are found by a keyed hash of the address and purpose, never by comparing the address as text, so a database that ignores case or accents (MySQL and MariaDB by default) can't hand one person's code to `josé@` when it was sent to `jose@`.
-- **One answer for every failure.** `Verdict::Rejected` carries the reason for your logs; show the person `Rejection::MESSAGE` whatever it was.
-- **Constant-time comparison**, operating-system randomness through Laravel's `str::random` (no character is likelier than another), secrets redacted from `Debug` output and zeroed when dropped, and `unsafe` code forbidden crate-wide.
-- **Magic links carry 256 random bits** and are redeemed only when you call `verify_link`, which you do from a `POST`. See [Magic links](#magic-links).
+This is what the crate is designed to do. It is not a guarantee: the crate has not had an independent security audit, it is version 0.1, and how safe sign-in is in your application also depends on the parts that stay yours. If you find a case where it doesn't do what is described here, please report it as [SECURITY.md](SECURITY.md) says.
 
-It does not rate-limit by IP address, send email, or know whether an account exists. See [What you still need to do](#what-you-still-need-to-do).
+- **Store only hashes.** The database is meant to hold an HMAC-SHA-256 of each code and link token, under a key derived from `APP_KEY`, and never the code or token itself. The aim is that a copy of the database without `APP_KEY` is not enough to recover a code or check a guess. Hashes are cleared when the code is used, replaced or locked out.
+- **Make codes hard to guess.** By default a code is 6 characters from 31 (no `0`/`O` or `1`/`I`/`L`), valid for 15 minutes, and burned after 5 wrong tries, which gives a guesser roughly 1 chance in 177 million per challenge. The application refuses to boot with settings that would give a guesser better than 1 in a million per challenge, so a 6-digit numeric code is rejected, with the length that would pass. This limits guessing against one challenge; it does not stop someone requesting many challenges, which is what the send limits and your own rate limiting are for.
+- **Count attempts under a row lock.** The newest challenge is locked while a guess is checked and counted, with the aim that racing requests are handled one at a time and don't get extra guesses.
+- **Single use.** Redeeming happens under the same lock, so that of two requests with the same code, one should win. A new email closes the previous one.
+- **Bind to the address and purpose.** A code is meant to work only for the email it was sent to and the purpose it was issued for (sign-in, account deletion, and so on).
+- **Limit sends.** By default one address can be sent a new code 30 seconds after the last one, and about 5 an hour. This uses Laravel's rate limiter, so it lives in your cache store and is only as reliable as that store.
+- **Keep look-alike addresses apart.** Rows are found by a keyed hash of the address and purpose, not by comparing the address as text, so that a database that ignores case or accents (MySQL and MariaDB by default) doesn't treat `josé@` and `jose@` as the same recipient.
+- **One answer for every failure.** `Verdict::Rejected` carries the reason for your logs; `Rejection::MESSAGE` is one message to show the person whatever the reason was. The crate does not try to make the timing of different failures identical.
+- **Careful handling of secrets.** Hashes are compared in constant time, codes and tokens come from operating-system randomness through Laravel's `str::random` with every character equally likely, secrets are redacted from `Debug` output and zeroed when dropped on a best-effort basis, and `unsafe` code is forbidden crate-wide.
+- **Magic links.** A link token is 43 random characters (about 256 bits) and is redeemed only when you call `verify_link`, which you should do from a `POST`. See [Magic links](#magic-links).
+
+What it does not do: rate-limit by IP address, send email, know whether an account exists, or protect a code once it is in someone's inbox. Anyone who can read the person's email can sign in as them. See [What you still need to do](#what-you-still-need-to-do).
 
 ## Installation
 
@@ -63,7 +65,7 @@ If your application logs in to the database as a role that doesn't own its table
 
 ## Signing in with a code
 
-Ask for the address and send the code. Answer the same way whether or not an account exists, so the form can't be used to find out who has one:
+Ask for the address and send the code. Answer the same way whether or not an account exists, so the form is harder to use for finding out who has one:
 
 ```rust
 use email_code_for_laravel::{Email, EmailCodes, Issue, Purpose};
@@ -115,7 +117,7 @@ Set `EMAIL_CODE_LINKS=true` and each challenge also carries `challenge.link`, a 
 let url = format!("{}/login/link/{}", config.app.url, link.expose());
 ```
 
-Two rules keep links safe:
+Two rules matter for links:
 
 1. **The `GET` must do nothing.** Mail scanners and browsers open links on their own. Make the linked page show a "Sign in" button that submits a form, and call `codes.verify_link(&token)` only in the `POST` that the button sends, behind CSRF protection. The verdict tells you the address and purpose.
 2. **Decide what the first use closes.** By default, using the link closes the code and the other way round. Mail apps often open the link in a different browser than the one waiting for the code; set `EMAIL_CODE_EACH_SECRET_ONCE=true` to let the code and the link each work once, so the waiting browser can still sign in.
@@ -124,7 +126,7 @@ Because the token is in the URL, set `Referrer-Policy: no-referrer` (or `same-or
 
 ## Other purposes
 
-Use a purpose of your own to confirm something sensitive by email. A code issued for one purpose is never accepted for another:
+Use a purpose of your own to confirm something sensitive by email. A code issued for one purpose is designed not to be accepted for another:
 
 ```rust
 let deleting = Purpose::new("delete-account")?;
@@ -159,9 +161,11 @@ Or set them in code with `config.section_mut::<EmailCodeConfig>()` in `with_conf
 
 ## How it is tested
 
-- **Property-based tests** (`proptest`) cover the pieces: every code character is equally likely, typed codes normalise the same way however they are spaced, hashes are bound to the address and purpose, and settings pass exactly when codes can't be guessed.
+Tests show the cases they cover, not the absence of bugs.
+
+- **Property-based tests** (`proptest`) cover the pieces: every code character is equally likely, typed codes normalise the same way however they are spaced, hashes are bound to the address and purpose, and settings pass exactly when they meet the guessing limit.
 - **Model-based tests** play random sequences of sends, right and wrong codes, codes from older emails or other addresses, link opens, waits and purges against the real service and a small reference model written straight from the rules above. They must agree at every step.
-- **Database differences are tested, not assumed.** The whole suite runs in CI once each on SQLite, PostgreSQL, MySQL and MariaDB, so the same random sequences must give the same answers on all four. Two more properties aim at where databases differ: addresses that some collations treat as equal (accents, case, look-alike letters) never share a challenge, and any address, purpose and expiry time comes back exactly as it went in.
+- **Database differences are tested.** The whole suite runs in CI once each on SQLite, PostgreSQL, MySQL and MariaDB, so the same random sequences must give the same answers on all four. Two more properties aim at where databases differ: addresses that some collations treat as equal (accents, case, look-alike letters) are checked not to share a challenge, and that any address, purpose and expiry time comes back exactly as it went in.
 
 ```shell
 cargo test                                          # SQLite
