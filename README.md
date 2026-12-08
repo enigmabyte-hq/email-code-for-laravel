@@ -145,6 +145,7 @@ codes.issue(&email, &deleting).await?;
 | `EMAIL_CODE_EACH_SECRET_ONCE` | `false` | Let the code and the link each work once |
 | `EMAIL_CODE_SEND_COOLDOWN` | `30` | Seconds before another send to the same address (`0` turns it off) |
 | `EMAIL_CODE_SENDS_PER_HOUR` | `5` | Sends to one address per hour (`0` turns it off) |
+| `EMAIL_CODE_TRANSACTION_ATTEMPTS` | `5` | Times a redeem or send transaction is run if the database aborts it for a deadlock |
 | `EMAIL_CODE_PRUNE` | `true` | Schedule `email-code:purge` hourly |
 
 Or set them in code with `config.section_mut::<EmailCodeConfig>()` in `with_config`. Whichever way, the boot check applies: codes must give a guesser no better than 1 chance in 1,000,000 across all allowed attempts, and that floor is not configurable.

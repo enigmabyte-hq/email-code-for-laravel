@@ -13,10 +13,6 @@ use crate::secret::{Code, Hasher, LinkToken};
 
 const TABLE: &str = "email_code_challenges";
 
-/// How many times a transaction is run when the database picks it as the victim of a deadlock
-/// between racing requests. Each run starts over, so nothing is counted or redeemed twice.
-const ATTEMPTS: u32 = 5;
-
 /// The secrets of a challenge that was just issued. This is the only time they exist in the clear:
 /// put them in the email and drop them.
 #[derive(Debug)]
@@ -163,7 +159,7 @@ impl EmailCodes {
         let recipient = self.hasher.recipient(email, purpose);
         let expires_at = laravel::now().timestamp().as_second() + i64::from(self.config.ttl);
 
-        db::transaction_with_attempts(ATTEMPTS, async |_| {
+        db::transaction_with_attempts(self.config.transaction_attempts, async |_| {
             db::table(TABLE)
                 .filter(col("recipient").eq(recipient.as_str()))
                 .update(values! { code_hash: None::<String>, link_hash: None::<String> })
@@ -205,7 +201,7 @@ impl EmailCodes {
         // so a database that compares text loosely can't mix up two addresses.
         let recipient = self.hasher.recipient(email, purpose);
 
-        let rejection = db::transaction_with_attempts(ATTEMPTS, async |_| {
+        let rejection = db::transaction_with_attempts(self.config.transaction_attempts, async |_| {
             claim(col("recipient").eq(recipient.as_str())).await?;
             let newest: Option<Row> = db::table(TABLE)
                 .filter(col("recipient").eq(recipient.as_str()))
@@ -279,7 +275,7 @@ impl EmailCodes {
         let link_hash = self.hasher.link(&token);
         let now = laravel::now().timestamp().as_second();
 
-        let redeemed = db::transaction_with_attempts(ATTEMPTS, async |_| {
+        let redeemed = db::transaction_with_attempts(self.config.transaction_attempts, async |_| {
             claim(col("link_hash").eq(link_hash.as_str())).await?;
             let open: Option<Row> = db::table(TABLE)
                 .filter(col("link_hash").eq(link_hash.as_str()) & col("expires_at").gt(now))

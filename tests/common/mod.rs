@@ -120,6 +120,7 @@ pub fn settings() -> impl Strategy<Value = EmailCodeConfig> {
             each_secret_once,
             send_cooldown: 0,
             sends_per_hour: 0,
+            transaction_attempts: 5,
             prune: true,
         }
     })

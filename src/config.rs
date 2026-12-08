@@ -42,6 +42,10 @@ pub struct EmailCodeConfig {
     /// Emails one address may be sent per hour. 0 turns the cap off.
     #[env("EMAIL_CODE_SENDS_PER_HOUR", default = 5)]
     pub sends_per_hour: u32,
+    /// How many times a database transaction is run when the database aborts it as the victim of
+    /// a deadlock between racing requests. Each run starts over, so nothing is counted twice.
+    #[env("EMAIL_CODE_TRANSACTION_ATTEMPTS", default = 5)]
+    pub transaction_attempts: u32,
     /// Whether the scheduler deletes expired challenges every hour.
     #[env("EMAIL_CODE_PRUNE", default = true)]
     pub prune: bool,
@@ -68,6 +72,9 @@ pub enum InsecureConfig {
     /// No attempt is allowed, so no code could ever be redeemed.
     #[error("EMAIL_CODE_MAX_ATTEMPTS must be at least 1")]
     Attempts,
+    /// No transaction would ever be run.
+    #[error("EMAIL_CODE_TRANSACTION_ATTEMPTS must be at least 1")]
+    TransactionAttempts,
     /// Too few possible codes for the attempts allowed.
     #[error(
         "the code can be guessed: {length} characters from an alphabet of {alphabet} with {attempts} attempts \
@@ -108,6 +115,9 @@ impl EmailCodeConfig {
         }
         if self.max_attempts < 1 {
             return Err(InsecureConfig::Attempts);
+        }
+        if self.transaction_attempts < 1 {
+            return Err(InsecureConfig::TransactionAttempts);
         }
 
         let required = MINIMUM_SAFETY_FACTOR * u128::from(self.max_attempts);
@@ -286,6 +296,21 @@ mod tests {
                 ..defaults()
             }),
             InsecureConfig::Attempts
+        );
+        assert_eq!(
+            refusal(EmailCodeConfig {
+                transaction_attempts: 0,
+                ..defaults()
+            }),
+            InsecureConfig::TransactionAttempts
+        );
+        assert_eq!(
+            EmailCodeConfig {
+                transaction_attempts: 1,
+                ..defaults()
+            }
+            .validate(),
+            Ok(())
         );
     }
 }
