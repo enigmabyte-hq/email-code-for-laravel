@@ -1,14 +1,17 @@
 # Mutation testing: changes the code one small piece at a time and expects a test to fail each
 # time, so a security check can't be weakened without the suite noticing.
 #
-# It takes about 20 minutes, so it doesn't run on every push. Start it by hand from the Actions
-# tab, on main, before publishing a release. It is kept apart from the release workflow on purpose:
-# it installs a third-party tool, and this job has a read-only token and no access to the release
-# environment.
+# It takes about 20 minutes, so it doesn't run on every push. The release workflow calls it first
+# and builds nothing if a mutation survives, and it can be started by hand from the Actions tab.
+#
+# It installs a third-party tool, so it is a job of its own with a read-only token. GitHub gives
+# every job its own token: the release job's write and signing permissions, and the release
+# environment, are out of this job's reach.
 name: Mutation testing
 
 on:
     workflow_dispatch:
+    workflow_call:
 
 permissions:
     contents: read
