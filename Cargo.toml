@@ -16,7 +16,7 @@ include = ["src/**", "database/migrations/**", "build.rs", "Cargo.toml", "README
 cargo-args = ["--features", "laravel-rust/database-sqlite"]
 
 [dependencies]
-laravel-rust = { version = "0.2", default-features = false, features = ["database"] }
+laravel-rust = { version = "0.3", default-features = false, features = ["database"] }
 # Laravel for Rust has no public keyed hash, so HMAC comes from the crates it uses itself.
 hmac = "0.13"
 sha2 = "0.11"
@@ -26,7 +26,7 @@ zeroize = { version = "1.8", features = ["derive"] }
 
 [dev-dependencies]
 # A package has no database driver of its own. The tests bring every driver, and choose by DATABASE_URL.
-laravel-rust = { version = "0.2", default-features = false, features = ["database-sqlite", "database-postgres", "database-mysql"] }
+laravel-rust = { version = "0.3", default-features = false, features = ["database-sqlite", "database-postgres", "database-mysql"] }
 proptest = "1"
 
 [lints.rust]
