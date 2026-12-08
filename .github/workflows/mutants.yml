@@ -1,8 +1,8 @@
 # Mutation testing: changes the code one small piece at a time and expects a test to fail each
 # time, so a security check can't be weakened without the suite noticing.
 #
-# It takes a while (roughly 40 minutes with two parallel builds, which is what fits on the
-# runner's disk), so it doesn't run on every push. Start it by hand from the Actions tab, on main,
+# It takes about 10 minutes with two parallel builds (four ran the runner out of disk), so it
+# doesn't run on every push. Start it by hand from the Actions tab, on main,
 # before running the Release workflow.
 #
 # It installs a third-party tool, so it is kept out of the release workflow entirely. That
