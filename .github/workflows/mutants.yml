@@ -1,7 +1,7 @@
 # Mutation testing: changes the code one small piece at a time and expects a test to fail each
 # time, so a security check can't be weakened without the suite noticing.
 #
-# It takes about 20 minutes, so it doesn't run on every push. Start it by hand from the Actions
+# It takes a while (roughly 40 minutes with two parallel builds, which is what fits on the runner's disk), so it doesn't run on every push. Start it by hand from the Actions
 # tab, on main, before publishing a release.
 #
 # It installs a third-party tool, so it is kept out of the release workflow entirely. That
@@ -35,7 +35,7 @@ jobs:
                   rustup default "$RUST_VERSION"
             - name: cargo-mutants (exact version, built from its own lockfile)
               run: cargo install --locked --version "$CARGO_MUTANTS_VERSION" cargo-mutants
-            - run: cargo mutants --no-shuffle -j 4
+            - run: cargo mutants --no-shuffle -j 2
             - name: Show what survived
               if: failure()
               run: cat mutants.out/missed.txt mutants.out/timeout.txt
