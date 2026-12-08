@@ -150,6 +150,27 @@ codes.issue(&email, &deleting).await?;
 
 Or set them in code with `config.section_mut::<EmailCodeConfig>()` in `with_config`. Whichever way, the boot check applies: codes must give a guesser no better than 1 chance in 1,000,000 across all allowed attempts, and that floor is not configurable.
 
+Values from the environment can only be checked when the application starts. If you fix the alphabet, code length and attempts in code, `CodeRules` runs the same check when the application is compiled, so a weak combination fails the build:
+
+```rust
+use email_code_for_laravel::{CodeRules, EmailCodeConfig};
+
+const RULES: CodeRules<'static> = CodeRules {
+    alphabet: "0123456789",
+    code_length: 8,
+    max_attempts: 3,
+}
+.checked(); // six digits here would be a compile error
+
+Application::configure()
+    .with_config(|config| {
+        let settings = config.section_mut::<EmailCodeConfig>();
+        *settings = settings.clone().with_rules(RULES);
+    })
+```
+
+`EmailCodes::config()` returns the settings in force, and `EmailCodes::with_config(..)` gives the same service under other settings for one purpose.
+
 `EmailCodes` runs its queries on whichever connection is the default where you call it, so it joins your transaction and follows `db::using_connection(..)`. Don't roll that transaction back after a rejection, or the wrong attempt it counted is forgotten.
 
 ## What you still need to do

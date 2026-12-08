@@ -92,43 +92,95 @@ pub enum InsecureConfig {
     },
 }
 
-impl EmailCodeConfig {
-    /// Refuses settings under which codes could be guessed or never redeemed. The service
-    /// provider runs this at boot, so an application with such settings doesn't start.
-    pub fn validate(&self) -> Result<(), InsecureConfig> {
+/// The settings that decide how hard a code is to guess, in a form that can be a constant, so a
+/// weak combination can fail the build instead of the boot:
+///
+/// ```
+/// use email_code_for_laravel::CodeRules;
+///
+/// const RULES: CodeRules<'static> = CodeRules {
+///     alphabet: "0123456789",
+///     code_length: 8,
+///     max_attempts: 3,
+/// }
+/// .checked();
+/// ```
+///
+/// Six digits there would not compile:
+///
+/// ```compile_fail
+/// use email_code_for_laravel::CodeRules;
+///
+/// const RULES: CodeRules<'static> = CodeRules {
+///     alphabet: "0123456789",
+///     code_length: 6,
+///     max_attempts: 3,
+/// }
+/// .checked();
+/// ```
+///
+/// Put them into the settings with [`EmailCodeConfig::with_rules`]. Settings that come from the
+/// environment can only be checked at boot, and still are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CodeRules<'a> {
+    /// The characters codes are drawn from: distinct ASCII capitals and digits.
+    pub alphabet: &'a str,
+    /// Characters in a code.
+    pub code_length: usize,
+    /// Wrong codes allowed before a challenge is burned.
+    pub max_attempts: u32,
+}
+
+impl CodeRules<'static> {
+    /// The rules the package uses when nothing is set, checked when the crate is compiled.
+    pub const DEFAULT: Self = Self {
+        alphabet: DEFAULT_ALPHABET,
+        code_length: 6,
+        max_attempts: 5,
+    }
+    .checked();
+}
+
+impl CodeRules<'_> {
+    /// Refuses rules under which a code could be guessed or never redeemed.
+    pub const fn check(&self) -> Result<(), InsecureConfig> {
         let alphabet = self.alphabet.as_bytes();
 
-        if !alphabet.iter().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()) {
-            return Err(InsecureConfig::AlphabetCharacters);
+        let mut index = 0;
+        while index < alphabet.len() {
+            if !(alphabet[index].is_ascii_uppercase() || alphabet[index].is_ascii_digit()) {
+                return Err(InsecureConfig::AlphabetCharacters);
+            }
+            index += 1;
         }
-        if alphabet.iter().enumerate().any(|(i, c)| alphabet[..i].contains(c)) {
-            return Err(InsecureConfig::AlphabetRepeats);
+
+        let mut index = 1;
+        while index < alphabet.len() {
+            let mut earlier = 0;
+            while earlier < index {
+                if alphabet[earlier] == alphabet[index] {
+                    return Err(InsecureConfig::AlphabetRepeats);
+                }
+                earlier += 1;
+            }
+            index += 1;
         }
+
         if alphabet.len() < 2 {
             return Err(InsecureConfig::AlphabetTooSmall);
         }
-        if !(1..=64).contains(&self.code_length) {
+        if self.code_length < 1 || self.code_length > 64 {
             return Err(InsecureConfig::CodeLength);
-        }
-        if !(1..=MAXIMUM_TTL).contains(&self.ttl) {
-            return Err(InsecureConfig::Ttl);
         }
         if self.max_attempts < 1 {
             return Err(InsecureConfig::Attempts);
         }
-        if self.transaction_attempts < 1 {
-            return Err(InsecureConfig::TransactionAttempts);
-        }
 
-        let required = MINIMUM_SAFETY_FACTOR * u128::from(self.max_attempts);
-        let size = alphabet.len() as u128;
-        let keyspace = |length: usize| size.checked_pow(u32::try_from(length).unwrap_or(u32::MAX));
-
-        // An overflowing keyspace is larger than any requirement.
-        if keyspace(self.code_length).is_some_and(|keyspace| keyspace < required) {
-            let needed = (self.code_length..=64)
-                .find(|&length| keyspace(length).is_none_or(|keyspace| keyspace >= required))
-                .unwrap_or(64);
+        if self.guessable(self.code_length) {
+            let mut needed = self.code_length;
+            while needed < 64 && self.guessable(needed) {
+                needed += 1;
+            }
 
             return Err(InsecureConfig::Guessable {
                 length: self.code_length,
@@ -136,6 +188,75 @@ impl EmailCodeConfig {
                 attempts: self.max_attempts,
                 needed,
             });
+        }
+
+        Ok(())
+    }
+
+    /// The same rules, or a panic naming what is wrong with them. In a `const` that panic is a
+    /// compile error.
+    #[must_use]
+    pub const fn checked(self) -> Self {
+        match self.check() {
+            Ok(()) => self,
+            Err(InsecureConfig::AlphabetCharacters) => panic!("the alphabet may hold only ASCII capitals and digits"),
+            Err(InsecureConfig::AlphabetRepeats) => panic!("the alphabet repeats a character"),
+            Err(InsecureConfig::AlphabetTooSmall) => panic!("the alphabet needs at least 2 characters"),
+            Err(InsecureConfig::CodeLength) => panic!("the code length must be between 1 and 64"),
+            Err(InsecureConfig::Attempts) => panic!("at least 1 attempt must be allowed"),
+            Err(_) => panic!(
+                "the code can be guessed: a guesser must have no better than 1 chance in 1,000,000 across the \
+                 attempts allowed; lengthen the code, widen the alphabet or allow fewer attempts"
+            ),
+        }
+    }
+
+    /// Whether codes of this length leave a guesser better odds than the floor. A keyspace too
+    /// large for a `u128` is larger than any requirement.
+    const fn guessable(&self, length: usize) -> bool {
+        let required = MINIMUM_SAFETY_FACTOR * self.max_attempts as u128;
+
+        // The length is at most 64 here.
+        #[allow(clippy::cast_possible_truncation)]
+        match (self.alphabet.len() as u128).checked_pow(length as u32) {
+            Some(keyspace) => keyspace < required,
+            None => false,
+        }
+    }
+}
+
+impl EmailCodeConfig {
+    /// These settings with the alphabet, code length and attempts taken from `rules`.
+    #[must_use]
+    pub fn with_rules(self, rules: CodeRules<'_>) -> Self {
+        Self {
+            alphabet: rules.alphabet.to_owned(),
+            code_length: rules.code_length,
+            max_attempts: rules.max_attempts,
+            ..self
+        }
+    }
+
+    /// The part of these settings that decides how hard a code is to guess.
+    #[must_use]
+    pub fn rules(&self) -> CodeRules<'_> {
+        CodeRules {
+            alphabet: &self.alphabet,
+            code_length: self.code_length,
+            max_attempts: self.max_attempts,
+        }
+    }
+
+    /// Refuses settings under which codes could be guessed or never redeemed. The service
+    /// provider runs this at boot, so an application with such settings doesn't start.
+    pub fn validate(&self) -> Result<(), InsecureConfig> {
+        self.rules().check()?;
+
+        if !(1..=MAXIMUM_TTL).contains(&self.ttl) {
+            return Err(InsecureConfig::Ttl);
+        }
+        if self.transaction_attempts < 1 {
+            return Err(InsecureConfig::TransactionAttempts);
         }
 
         Ok(())
@@ -202,6 +323,12 @@ mod tests {
     #[test]
     fn the_defaults_pass_with_room_to_spare() {
         assert_eq!(EmailCodeConfig::default().validate(), Ok(()));
+        // The rules checked at compile time are the ones the environment defaults to.
+        assert_eq!(EmailCodeConfig::default().rules(), CodeRules::DEFAULT);
+        assert_eq!(
+            EmailCodeConfig::default().with_rules(CodeRules::DEFAULT),
+            EmailCodeConfig::default()
+        );
         // 31^6 codes over 5 attempts: about 1 in 177 million.
         assert!(31_u128.pow(6) / 5 > 100 * MINIMUM_SAFETY_FACTOR);
     }
@@ -220,6 +347,41 @@ mod tests {
             digits(2).validate(),
             Err(InsecureConfig::Guessable { needed: 7, .. })
         ));
+    }
+
+    #[test]
+    fn rules_set_in_code_replace_the_three_settings_they_cover() {
+        const RULES: CodeRules<'static> = CodeRules {
+            alphabet: "0123456789",
+            code_length: 8,
+            max_attempts: 3,
+        }
+        .checked();
+
+        let config = EmailCodeConfig::default().with_rules(RULES);
+
+        assert_eq!(config.rules(), RULES);
+        assert_eq!(config.validate(), Ok(()));
+        assert_eq!(
+            EmailCodeConfig {
+                alphabet: "0123456789".to_owned(),
+                code_length: 8,
+                max_attempts: 3,
+                ..config.clone()
+            },
+            config
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "the code can be guessed")]
+    fn checking_weak_rules_outside_a_constant_panics() {
+        let _ = CodeRules {
+            alphabet: "0123456789",
+            code_length: 6,
+            max_attempts: 5,
+        }
+        .checked();
     }
 
     #[test]
