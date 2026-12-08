@@ -1,7 +1,17 @@
-# Runs when a GitHub release is PUBLISHED. It builds the crate file from the tagged commit with no
-# cache of any kind, runs mutation testing, tests it on all four databases, and attaches to the release:
+# Started by hand from the Actions tab, on main ("Run workflow"). It builds the crate file from
+# that commit with no cache of any kind, tests it on all four databases, and creates a DRAFT
+# release vX.Y.Z (X.Y.Z is the version in Cargo.toml) holding:
 #   email-code-for-laravel-X.Y.Z.crate, its .sha256, and a build provenance attestation
 #   (check one with `gh attestation verify FILE --repo enigmabyte-hq/email-code-for-laravel`).
+#
+# Nothing is public until you open the draft, read it, and press Publish. Publishing creates the
+# tag on the commit that was built. With "Enable release immutability" on (Settings > General >
+# Releases), the tag and the files are locked from then on, which is why the files go in while
+# the release is still a draft.
+#
+# To release: bump the version in Cargo.toml by pull request, run "Mutation testing" on main,
+# run this workflow on main, approve it, then publish the draft. If a run fails after the draft
+# was created, delete the draft before running it again.
 #
 # It does not publish to crates.io. That is a separate decision and a separate, reviewed step.
 #
@@ -10,8 +20,7 @@
 name: Release
 
 on:
-    release:
-        types: [published]
+    workflow_dispatch:
 
 permissions:
     contents: read
@@ -24,7 +33,7 @@ env:
 jobs:
     # Mutation testing installs a third-party tool, so it never runs in this workflow. It runs in
     # its own (mutants.yml), and this job only looks up whether it passed on the commit being
-    # released. Run "Mutation testing" on main from the Actions tab before publishing.
+    # released. Run "Mutation testing" on main from the Actions tab before this workflow.
     mutation-tested:
         runs-on: ubuntu-26.04
         timeout-minutes: 5
@@ -47,7 +56,7 @@ jobs:
         timeout-minutes: 30
         environment: release
         permissions:
-            contents: write # attach files to the release
+            contents: write # create the draft release
             id-token: write # sign the attestation
             attestations: write # store the attestation
         services:
@@ -78,11 +87,10 @@ jobs:
                 options: >-
                     --health-cmd "healthcheck.sh --connect --innodb_initialized" --health-interval 5s
                     --health-timeout 5s --health-retries 30
-        env:
-            TAG: ${{ github.event.release.tag_name }}
         steps:
-            - name: Check the tag is vX.Y.Z
-              run: echo "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'
+            - name: Release only from main
+              run: |
+                  [ "$GITHUB_REF" = "refs/heads/main" ] || { echo "::error::Run this workflow on main, not $GITHUB_REF"; exit 1; }
 
             - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
               with:
@@ -93,10 +101,16 @@ jobs:
                   rustup toolchain install "$RUST_VERSION" --profile minimal --component rustfmt,clippy
                   rustup default "$RUST_VERSION"
 
-            - name: Check Cargo.toml version matches the tag
+            - name: Take the version from Cargo.toml and check it is not released yet
+              env:
+                  GH_TOKEN: ${{ github.token }}
               run: |
                   v=$(cargo metadata --locked --no-deps --format-version 1 | sed -n 's/.*"version":"\([^"]*\)".*/\1/p' | head -1)
-                  [ "v$v" = "$TAG" ] || { echo "Cargo.toml says $v but the tag is $TAG"; exit 1; }
+                  echo "$v" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || { echo "::error::Cargo.toml version $v is not X.Y.Z"; exit 1; }
+                  if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/v$v" --silent 2>/dev/null; then
+                      echo "::error::Tag v$v already exists. Bump the version in Cargo.toml first."
+                      exit 1
+                  fi
                   echo "VERSION=$v" >> "$GITHUB_ENV"
 
             - run: cargo fmt --check
@@ -128,10 +142,11 @@ jobs:
               with:
                   subject-path: target/package/email-code-for-laravel-${{ env.VERSION }}.crate
 
-            - name: Attach to the release
+            - name: Create the draft release with the files attached
               env:
                   GH_TOKEN: ${{ github.token }}
               run: |
-                  gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" \
+                  gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" \
+                      --draft --target "$GITHUB_SHA" --title "v$VERSION" --generate-notes \
                       "target/package/email-code-for-laravel-$VERSION.crate" \
                       "target/package/email-code-for-laravel-$VERSION.crate.sha256"
