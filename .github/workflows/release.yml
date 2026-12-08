@@ -1,7 +1,10 @@
 # Runs when a GitHub release is PUBLISHED. It builds the crate file from the tagged commit with no
-# cache of any kind, runs mutation testing, tests it on all four databases, and attaches to the release:
+# cache of any kind, tests it on all four databases, and attaches to the release:
 #   email-code-for-laravel-X.Y.Z.crate, its .sha256, and a build provenance attestation
 #   (check one with `gh attestation verify FILE --repo enigmabyte-hq/email-code-for-laravel`).
+#
+# Nothing here installs a third-party tool. Mutation testing does, so it is a separate workflow
+# (mutants.yml) to run by hand before publishing a release.
 #
 # It does not publish to crates.io. That is a separate decision and a separate, reviewed step.
 #
@@ -22,12 +25,7 @@ env:
     CARGO_INCREMENTAL: 0
 
 jobs:
-    # No release is built from code in which a mutation survives the tests.
-    mutants:
-        uses: ./.github/workflows/mutants.yml
-
     build:
-        needs: mutants
         runs-on: ubuntu-26.04
         timeout-minutes: 30
         environment: release
