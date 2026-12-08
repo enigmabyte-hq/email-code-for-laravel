@@ -7,7 +7,7 @@ use laravel::prelude::*;
 use laravel::rate_limit::{self, Limit, TooManyAttempts};
 use laravel::time::Timestamp;
 
-use crate::config::EmailCodeConfig;
+use crate::config::{EmailCodeConfig, InsecureConfig};
 use crate::identity::{Email, Purpose};
 use crate::secret::{Code, Hasher, LinkToken};
 
@@ -110,6 +110,18 @@ impl EmailCodes {
         Ok(Self {
             config: settings,
             hasher: Hasher::new(encrypter.key()),
+        })
+    }
+
+    /// The same service under other settings, for a purpose that needs its own: a longer code
+    /// or a shorter life for something sensitive, say. The settings pass the same check the
+    /// application's do at boot.
+    pub fn with_config(&self, config: EmailCodeConfig) -> Result<Self, InsecureConfig> {
+        config.validate()?;
+
+        Ok(Self {
+            config,
+            hasher: self.hasher.clone(),
         })
     }
 

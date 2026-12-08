@@ -18,13 +18,23 @@ use proptest::prelude::*;
 
 /// The application under test. It uses SQLite unless `DATABASE_URL` names another database, which
 /// is how CI runs the same tests on PostgreSQL, MySQL and MariaDB.
+///
+/// Each test gets a SQLite file of its own, named after the test's thread. SQLite allows one
+/// writer per file, and tests that build many applications would otherwise make the tests beside
+/// them wait on its lock until they time out.
 pub fn configure() -> ApplicationBuilder {
-    let sqlite = concat!(
-        "sqlite://",
-        env!("CARGO_MANIFEST_DIR"),
-        "/target/package-tests.sqlite?mode=rwc"
+    let thread = std::thread::current();
+    let test: String = thread
+        .name()
+        .unwrap_or("main")
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    let sqlite = format!(
+        "sqlite://{}/target/tests-{test}.sqlite?mode=rwc",
+        env!("CARGO_MANIFEST_DIR")
     );
-    let database = std::env::var("DATABASE_URL").unwrap_or_else(|_| sqlite.to_owned());
+    let database = std::env::var("DATABASE_URL").unwrap_or(sqlite);
 
     Application::configure()
         .for_testing(env!("CARGO_MANIFEST_DIR"))

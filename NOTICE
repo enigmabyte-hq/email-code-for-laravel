@@ -1,5 +1,5 @@
 email-code-for-laravel
-Copyright (c) 2026 enigmabyte-hq
+Copyright (c) 2026 Enigma Byte LLC
 
 The design of this crate (keyed hashes instead of stored secrets, a boot-time check that refuses
 guessable codes, attempt lockout, a resend cooldown, and magic links that are only
