@@ -181,8 +181,15 @@ mod tests {
 
     use super::*;
 
+    /// A key drawn once per test run. No key is written into the source, test or not.
+    fn random_key() -> Zeroizing<String> {
+        random(32)
+    }
+
     fn hasher() -> Hasher {
-        Hasher::new(&[7; 32])
+        static KEY: std::sync::LazyLock<Zeroizing<String>> = std::sync::LazyLock::new(random_key);
+
+        Hasher::new(KEY.as_bytes())
     }
 
     proptest! {
@@ -292,7 +299,7 @@ mod tests {
     #[test]
     fn hashes_depend_on_the_key_and_never_show_the_secret() {
         let token = LinkToken::generate();
-        let other = Hasher::new(&[8; 32]);
+        let other = Hasher::new(random_key().as_bytes());
 
         assert_ne!(hasher().link(&token), other.link(&token));
         assert_eq!(hasher().link(&token), hasher().link(&token));
