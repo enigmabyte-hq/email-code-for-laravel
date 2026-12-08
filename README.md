@@ -30,7 +30,7 @@ This is what the crate is designed to do. It is not a guarantee: the crate has n
 
 - **Store only hashes.** The database is meant to hold an HMAC-SHA-256 of each code and link token, under a key derived from `APP_KEY`, and never the code or token itself. The aim is that a copy of the database without `APP_KEY` is not enough to recover a code or check a guess. Hashes are cleared when the code is used, replaced or locked out.
 - **Make codes hard to guess.** By default a code is 6 characters from 31 (no `0`/`O` or `1`/`I`/`L`), valid for 15 minutes, and burned after 5 wrong tries, which gives a guesser roughly 1 chance in 177 million per challenge. The application refuses to boot with settings that would give a guesser better than 1 in a million per challenge, so a 6-digit numeric code is rejected, with the length that would pass. This limits guessing against one challenge; it does not stop someone requesting many challenges, which is what the send limits and your own rate limiting are for.
-- **Count attempts under a row lock.** The newest challenge is locked while a guess is checked and counted, with the aim that racing requests are handled one at a time and don't get extra guesses.
+- **Count attempts under a lock.** The newest challenge is locked while a guess is checked and counted (a row lock, or SQLite's write lock), with the aim that racing requests are handled one at a time and don't get extra guesses.
 - **Single use.** Redeeming happens under the same lock, so that of two requests with the same code, one should win. A new email closes the previous one.
 - **Bind to the address and purpose.** A code is meant to work only for the email it was sent to and the purpose it was issued for (sign-in, account deletion, and so on).
 - **Limit sends.** By default one address can be sent a new code 30 seconds after the last one, and about 5 an hour. This uses Laravel's rate limiter, so it lives in your cache store and is only as reliable as that store.
@@ -165,6 +165,7 @@ Tests show the cases they cover, not the absence of bugs.
 
 - **Property-based tests** (`proptest`) cover the pieces: every code character is equally likely, typed codes normalise the same way however they are spaced, hashes are bound to the address and purpose, and settings pass exactly when they meet the guessing limit.
 - **Model-based tests** play random sequences of sends, right and wrong codes, codes from older emails or other addresses, link opens, waits and purges against the real service and a small reference model written straight from the rules above. They must agree at every step.
+- **A concurrency test** commits a challenge and lets many guesses and redemptions race on separate connections, checking that one redemption wins and no more guesses are counted than allowed. Removing the locking makes it fail.
 - **Database differences are tested.** The whole suite runs in CI once each on SQLite, PostgreSQL, MySQL and MariaDB, so the same random sequences must give the same answers on all four. Two more properties aim at where databases differ: addresses that some collations treat as equal (accents, case, look-alike letters) are checked not to share a challenge, and that any address, purpose and expiry time comes back exactly as it went in.
 
 ```shell

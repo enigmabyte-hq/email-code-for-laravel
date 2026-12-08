@@ -89,6 +89,20 @@ struct Row {
     expires_at: i64,
 }
 
+/// Makes the transaction wait its turn for the matching rows by writing to them first.
+///
+/// `SELECT .. FOR UPDATE` alone isn't enough everywhere: SQLite has no row locks, and two of its
+/// transactions that both read and then write can't both go on, so one fails. A write that
+/// changes nothing takes SQLite's write lock up front, and a row lock on the other databases.
+async fn claim(rows: impl db::IntoCondition) -> laravel::Result<()> {
+    db::table(TABLE)
+        .filter(rows)
+        .update(values! { attempts: col("attempts") })
+        .await?;
+
+    Ok(())
+}
+
 /// Issues and redeems challenges in the application's database, on the application's clock.
 ///
 /// Queries run on whichever connection is the default where you call a method, and join a
@@ -189,6 +203,7 @@ impl EmailCodes {
         let recipient = self.hasher.recipient(email, purpose);
 
         let rejection = db::transaction(async |_| {
+            claim(col("recipient").eq(recipient.as_str())).await?;
             let newest: Option<Row> = db::table(TABLE)
                 .filter(col("recipient").eq(recipient.as_str()))
                 .order_by(col("id").desc())
@@ -262,6 +277,7 @@ impl EmailCodes {
         let now = laravel::now().timestamp().as_second();
 
         let redeemed = db::transaction(async |_| {
+            claim(col("link_hash").eq(link_hash.as_str())).await?;
             let open: Option<Row> = db::table(TABLE)
                 .filter(col("link_hash").eq(link_hash.as_str()) & col("expires_at").gt(now))
                 .lock_for_update()
