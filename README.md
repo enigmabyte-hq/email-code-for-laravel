@@ -1,5 +1,8 @@
 # email-code-for-laravel
 
+[![crates.io](https://img.shields.io/crates/v/email-code-for-laravel.svg)](https://crates.io/crates/email-code-for-laravel)
+[![docs.rs](https://img.shields.io/docsrs/email-code-for-laravel)](https://docs.rs/email-code-for-laravel)
+
 Passwordless sign-in for [Laravel for Rust](https://laravel.com/rust): the person types their email address, gets a short code (and, if you turn it on, a magic link), and is signed in. No passwords to store, reset or leak.
 
 > [!NOTE]
@@ -45,9 +48,8 @@ What it does not do: rate-limit by IP address, send email, know whether an accou
 
 Requires Rust 1.99 and Laravel for Rust 0.2. It works on every database Laravel does: PostgreSQL, MySQL, MariaDB and SQLite.
 
-```toml
-[dependencies]
-email-code-for-laravel = { git = "https://github.com/enigmabyte-hq/email-code-for-laravel", tag = "v0.1.0" }
+```shell
+cargo add email-code-for-laravel
 ```
 
 Register the provider in `src/app.rs`:
