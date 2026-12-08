@@ -1,5 +1,5 @@
 # Runs when a GitHub release is PUBLISHED. It builds the crate file from the tagged commit with no
-# cache of any kind, tests it on all four databases, and attaches to the release:
+# cache of any kind, runs mutation testing, tests it on all four databases, and attaches to the release:
 #   email-code-for-laravel-X.Y.Z.crate, its .sha256, and a build provenance attestation
 #   (check one with `gh attestation verify FILE --repo enigmabyte-hq/email-code-for-laravel`).
 #
@@ -22,7 +22,27 @@ env:
     CARGO_INCREMENTAL: 0
 
 jobs:
+    # Mutation testing installs a third-party tool, so it never runs in this workflow. It runs in
+    # its own (mutants.yml), and this job only looks up whether it passed on the commit being
+    # released. Run "Mutation testing" on main from the Actions tab before publishing.
+    mutation-tested:
+        runs-on: ubuntu-26.04
+        timeout-minutes: 5
+        permissions:
+            actions: read
+        steps:
+            - name: Require a passing mutation testing run on this commit
+              env:
+                  GH_TOKEN: ${{ github.token }}
+              run: |
+                  passed=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/mutants.yml/runs?head_sha=$GITHUB_SHA&status=success&per_page=1" --jq '.total_count')
+                  if [ "$passed" -lt 1 ]; then
+                      echo "::error::No passing Mutation testing run for $GITHUB_SHA. Run it from the Actions tab on this commit, then re-run this job."
+                      exit 1
+                  fi
+
     build:
+        needs: mutation-tested
         runs-on: ubuntu-26.04
         timeout-minutes: 30
         environment: release
