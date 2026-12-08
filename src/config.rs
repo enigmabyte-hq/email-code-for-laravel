@@ -177,16 +177,11 @@ impl CodeRules<'_> {
         }
 
         if self.guessable(self.code_length) {
-            let mut needed = self.code_length;
-            while needed < 64 && self.guessable(needed) {
-                needed += 1;
-            }
-
             return Err(InsecureConfig::Guessable {
                 length: self.code_length,
                 alphabet: alphabet.len(),
                 attempts: self.max_attempts,
-                needed,
+                needed: self.shortest_safe(self.code_length),
             });
         }
 
@@ -208,6 +203,16 @@ impl CodeRules<'_> {
                 "the code can be guessed: a guesser must have no better than 1 chance in 1,000,000 across the \
                  attempts allowed; lengthen the code, widen the alphabet or allow fewer attempts"
             ),
+        }
+    }
+
+    /// The shortest length from `length` up that is not guessable. Two characters and 64 places
+    /// are already more codes than any number of attempts needs, so this ends by 64.
+    const fn shortest_safe(&self, length: usize) -> usize {
+        if self.guessable(length) {
+            self.shortest_safe(length + 1)
+        } else {
+            length
         }
     }
 
@@ -382,6 +387,45 @@ mod tests {
             max_attempts: 5,
         }
         .checked();
+    }
+
+    #[test]
+    fn a_repeated_character_is_refused_wherever_it_sits() {
+        for alphabet in ["AAB", "ABA", "BAA", "ABCDEFGHJKMNPQRSTUVWXYZ2345678A"] {
+            let rules = CodeRules {
+                alphabet,
+                ..CodeRules::DEFAULT
+            };
+
+            assert_eq!(rules.check(), Err(InsecureConfig::AlphabetRepeats), "{alphabet}");
+        }
+    }
+
+    #[test]
+    fn the_smallest_alphabet_and_most_attempts_still_pass_at_the_longest_code() {
+        let rules = CodeRules {
+            alphabet: "AB",
+            code_length: 1,
+            max_attempts: u32::MAX,
+        };
+
+        assert_eq!(
+            rules.check(),
+            Err(InsecureConfig::Guessable {
+                length: 1,
+                alphabet: 2,
+                attempts: u32::MAX,
+                needed: 52
+            })
+        );
+        assert_eq!(
+            CodeRules {
+                code_length: 64,
+                ..rules
+            }
+            .check(),
+            Ok(())
+        );
     }
 
     #[test]
