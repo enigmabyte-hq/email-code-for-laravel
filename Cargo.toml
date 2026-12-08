@@ -9,7 +9,7 @@ repository = "https://github.com/enigmabyte-hq/email-code-for-laravel"
 readme = "README.md"
 keywords = ["laravel", "authentication", "passwordless", "otp", "magic-link"]
 categories = ["authentication", "web-programming"]
-include = ["src/**", "database/migrations/**", "build.rs", "Cargo.toml", "README.md", "SECURITY.md", "LICENSE-MIT", "LICENSE-APACHE", "NOTICE"]
+include = ["src/**", "database/migrations/**", "build.rs", "Cargo.toml", "README.md", "LICENSE-MIT", "LICENSE-APACHE", "NOTICE"]
 
 # docs.rs builds with no database driver, which a Laravel for Rust package can't do.
 [package.metadata.docs.rs]

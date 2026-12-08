@@ -29,7 +29,7 @@ Your application keeps the parts that are specific to it: the pages, the email, 
 
 ## Security design
 
-This is what the crate is designed to do. It is not a guarantee: the crate has not had an independent security audit, it is version 0.1, and how safe sign-in is in your application also depends on the parts that stay yours. If you find a case where it doesn't do what is described here, please report it as [SECURITY.md](SECURITY.md) says.
+This is what the crate is designed to do. It is not a guarantee: the crate has not had an independent security audit, it is version 0.1, and how safe sign-in is in your application also depends on the parts that stay yours. If you find a case where it doesn't do what is described here, please report it as our [security policy](https://github.com/enigmabyte-hq/email-code-for-laravel/security/policy) says.
 
 - **Store only hashes.** The database is meant to hold an HMAC-SHA-256 of each code and link token, under a key derived from `APP_KEY`, and never the code or token itself. The aim is that a copy of the database without `APP_KEY` is not enough to recover a code or check a guess. Hashes are cleared when the code is used, replaced or locked out.
 - **Make codes hard to guess.** By default a code is 6 characters from 31 (no `0`/`O` or `1`/`I`/`L`), valid for 15 minutes, and burned after 5 wrong tries, which gives a guesser roughly 1 chance in 177 million per challenge. The application refuses to boot with settings that would give a guesser better than 1 in a million per challenge, so a 6-digit numeric code is rejected, with the length that would pass. This limits guessing against one challenge; it does not stop someone requesting many challenges, which is what the send limits and your own rate limiting are for.
@@ -185,7 +185,7 @@ Application::configure()
 
 ## Security
 
-Please report vulnerabilities privately. See [SECURITY.md](SECURITY.md).
+Please report vulnerabilities privately. See our [security policy](https://github.com/enigmabyte-hq/email-code-for-laravel/security/policy).
 
 ## Credits
 
