@@ -20,7 +20,7 @@ if codes.verify_code(&email, &Purpose::sign_in(), &form.code).await?.is_accepted
 
 ## What it does, and what stays yours
 
-The crate makes codes and links, remembers them safely, and decides whether one is good. It ships a service provider, its configuration, one migration, and a command that prunes old rows.
+The crate generates codes and links, stores a keyed hash of each one (never the code or link itself), and checks what a visitor submits against it. It ships a service provider, its configuration, one migration, and a command that prunes old rows.
 
 Your application keeps the parts that are specific to it: the pages, the email, finding or creating the account, and starting the session.
 
