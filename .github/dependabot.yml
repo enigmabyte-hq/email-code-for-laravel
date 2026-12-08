@@ -1,0 +1,9 @@
+# Keeps the pinned action commits and the locked crates current, through pull requests that CI checks.
+version: 2
+updates:
+    - package-ecosystem: github-actions
+      directory: /
+      schedule: { interval: weekly }
+    - package-ecosystem: cargo
+      directory: /
+      schedule: { interval: weekly }

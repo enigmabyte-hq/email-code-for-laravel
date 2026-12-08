@@ -1,0 +1,73 @@
+# Every action is pinned to a full commit SHA; the tag in the comment is for people and Dependabot.
+# No job uses a cache, and no job has a secret or a writable token, so a pull request from anyone
+# can run this safely.
+name: CI
+
+on:
+    push:
+        branches: [main]
+    pull_request:
+
+permissions:
+    contents: read
+
+concurrency:
+    group: ${{ github.workflow }}-${{ github.ref }}
+    cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+    RUST_VERSION: '1.100.1' # keep in step with release.yml
+    MSRV: '1.99.0' # keep in step with rust-version in Cargo.toml
+    CARGO_TERM_COLOR: always
+    CARGO_INCREMENTAL: 0
+
+jobs:
+    test:
+        runs-on: ubuntu-24.04
+        timeout-minutes: 30
+        services:
+            postgres:
+                image: postgres:19-trixie@sha256:4ea94de574c17f0372722806c949757050fbb1cd7648410fe45d6bba275cc00e
+                env:
+                    POSTGRES_PASSWORD: password
+                    POSTGRES_DB: email_code
+                ports: ['5432:5432']
+                options: >-
+                    --health-cmd "pg_isready -U postgres" --health-interval 5s
+                    --health-timeout 5s --health-retries 10
+        steps:
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  persist-credentials: false
+            - name: Rust toolchain (exact version, via the runner's rustup)
+              run: |
+                  rustup toolchain install "$RUST_VERSION" --profile minimal --component rustfmt,clippy
+                  rustup default "$RUST_VERSION"
+            - run: cargo fmt --check
+            - run: cargo clippy --locked --all-targets -- -D warnings
+            - name: Test on SQLite
+              run: cargo test --locked
+            - name: Test on PostgreSQL
+              run: cargo test --locked --test package
+              env:
+                  DATABASE_URL: postgres://postgres:password@127.0.0.1:5432/email_code
+            - name: Test the framework-free core
+              run: cargo test --locked --no-default-features
+            - name: Docs build without warnings
+              # A package has no database driver of its own, so the docs borrow one to compile.
+              run: cargo doc --locked --no-deps --features laravel-rust/database-sqlite
+              env:
+                  RUSTDOCFLAGS: -D warnings
+
+    msrv:
+        runs-on: ubuntu-24.04
+        timeout-minutes: 30
+        steps:
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  persist-credentials: false
+            - name: Oldest supported Rust
+              run: |
+                  rustup toolchain install "$MSRV" --profile minimal
+                  rustup default "$MSRV"
+            - run: cargo check --locked --all-targets
