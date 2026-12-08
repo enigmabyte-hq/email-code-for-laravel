@@ -1,0 +1,12 @@
+email-code-for-laravel
+Copyright (c) 2026 enigmabyte-hq
+
+The design of this crate (keyed hashes instead of stored secrets, a boot-time check that refuses
+guessable codes, attempt lockout, an escalating resend cooldown, and magic links that are only
+redeemed by a deliberate POST) follows pushery/email-magic-link-for-laravel, a PHP package:
+
+    MIT License
+    Copyright (c) 2026 Pushery
+    https://github.com/pushery/email-magic-link-for-laravel
+
+No code from that package is included. This is an independent implementation in Rust.
