@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 55358ea5ad8438adcdb320277d1a13f5969bdd04398130b2cd0b21a21b463bb3 # shrinks to policy = ResendPolicy { cooldown_base: 0, cooldown_factor: 1, cooldown_max: 0, window: 774, max_sends: 1 }, offsets = [2888, 2887], wait = 0
