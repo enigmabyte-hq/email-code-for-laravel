@@ -1,41 +1,14 @@
 //! The package inside a Laravel for Rust application: provider, migration, service, clock and command.
 //!
-//! Runs on SQLite unless `DATABASE_URL` names another database, as CI does for PostgreSQL.
+//! Runs on SQLite unless `DATABASE_URL` names another database, as CI does for PostgreSQL, MySQL
+//! and MariaDB.
 
 mod common;
 
-use email_code_for_laravel::{
-    DatabaseStore, Email, EmailCodeConfig, EmailCodeServiceProvider, EmailCodes, Engine, Issue, Purpose, Rejection,
-    Verdict,
-};
+use common::{configure, create};
+use email_code_for_laravel::{Email, EmailCodeConfig, EmailCodes, Issue, Purpose, Rejection, Verdict};
 use laravel::db;
-use laravel::foundation::ApplicationBuilder;
 use laravel::testing::prelude::*;
-use proptest::strategy::{Strategy, ValueTree};
-use proptest::test_runner::TestRunner;
-
-fn configure() -> ApplicationBuilder {
-    let database = std::env::var("DATABASE_URL").unwrap_or_else(|_| {
-        concat!(
-            "sqlite://",
-            env!("CARGO_MANIFEST_DIR"),
-            "/target/package-tests.sqlite?mode=rwc"
-        )
-        .to_owned()
-    });
-
-    Application::configure()
-        .for_testing(env!("CARGO_MANIFEST_DIR"))
-        .with_env("DATABASE_URL", database)
-        .with_providers(|providers| {
-            providers.add(EmailCodeServiceProvider);
-        })
-        .refresh_database()
-}
-
-fn create() -> Application {
-    configure().create()
-}
 
 fn ada() -> Email {
     Email::parse(" Ada@Example.test ").unwrap()
@@ -44,7 +17,7 @@ fn ada() -> Email {
 async fn send(codes: &EmailCodes, email: &Email) -> email_code_for_laravel::Challenge {
     match codes.issue(email, &Purpose::sign_in()).await.unwrap() {
         Issue::Sent(challenge) => challenge,
-        Issue::Throttled { .. } => panic!("the challenge was throttled"),
+        Issue::Throttled(_) => panic!("the challenge was throttled"),
     }
 }
 
@@ -163,10 +136,10 @@ async fn a_second_email_waits_for_the_cooldown_and_replaces_the_first(app: Appli
     let first = send(&codes, &ada()).await;
 
     app.travel(29.seconds());
-    assert!(matches!(
-        codes.issue(&ada(), &sign_in).await?,
-        Issue::Throttled { retry_after: 1, .. }
-    ));
+    let Issue::Throttled(wait) = codes.issue(&ada(), &sign_in).await? else {
+        panic!("a second email went out inside the cooldown")
+    };
+    assert_eq!(wait.retry_after(), 1.second());
 
     app.travel(1.second());
     let second = send(&codes, &ada()).await;
@@ -183,6 +156,47 @@ async fn a_second_email_waits_for_the_cooldown_and_replaces_the_first(app: Appli
     );
 
     Ok(())
+}
+
+#[laravel::test(app = create)]
+async fn an_address_gets_five_emails_an_hour_and_others_are_unaffected(app: Application) -> laravel::Result<()> {
+    let codes = app.resolve::<EmailCodes>().await;
+    let sign_in = Purpose::sign_in();
+    app.freeze_time();
+
+    for _ in 0..5 {
+        send(&codes, &ada()).await;
+        app.travel(31.second());
+    }
+
+    assert!(matches!(codes.issue(&ada(), &sign_in).await?, Issue::Throttled(_)));
+    assert_eq!(
+        db::query!("SELECT COUNT(*) FROM email_code_challenges")
+            .scalar::<i64>()
+            .await?,
+        Some(5)
+    );
+    send(&codes, &Email::parse("grace@example.test").unwrap()).await;
+    let deleting = Purpose::new("delete-account").unwrap();
+    assert!(matches!(codes.issue(&ada(), &deleting).await?, Issue::Sent(_)));
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn the_send_limits_can_be_turned_off() {
+    let app = configure()
+        .with_envs([("EMAIL_CODE_SEND_COOLDOWN", "0"), ("EMAIL_CODE_SENDS_PER_HOUR", "0")])
+        .create();
+
+    app.scope(async || {
+        let codes = app.resolve::<EmailCodes>().await;
+
+        for _ in 0..20 {
+            send(&codes, &ada()).await;
+        }
+    })
+    .await;
 }
 
 #[laravel::test]
@@ -271,43 +285,24 @@ async fn settings_can_be_overridden_in_the_application() {
 }
 
 #[laravel::test(app = create)]
-async fn the_purge_command_deletes_only_old_challenges(app: Application) -> laravel::Result<()> {
+async fn the_purge_command_deletes_only_expired_challenges(app: Application) -> laravel::Result<()> {
     let codes = app.resolve::<EmailCodes>().await;
     send(&codes, &ada()).await;
 
-    app.travel(59.minutes());
+    app.travel(14.minutes());
     send(&codes, &Email::parse("grace@example.test").unwrap()).await;
-    app.travel(2.minutes());
+    app.travel(1.minute());
 
     app.command("email-code:purge")
         .await
         .assert_successful()
-        .assert_error_output_contains("Deleted 1 old");
+        .assert_error_output_contains("Deleted 1 expired");
     assert_eq!(
         db::query!("SELECT email FROM email_code_challenges")
             .select_as::<String>()
             .await?,
         ["grace@example.test"]
     );
-
-    Ok(())
-}
-
-/// The model-based test again, this time through the SQL the package really runs.
-#[laravel::test(app = create)]
-async fn the_database_store_agrees_with_the_model(_app: Application) -> laravel::Result<()> {
-    let mut runner = TestRunner::deterministic();
-    let cases = (common::policies(), common::steps());
-
-    for case in 0..60 {
-        let (policy, steps) = cases.new_tree(&mut runner).unwrap().current();
-        db::query!("DELETE FROM email_code_challenges").delete().await?;
-
-        let engine = Engine::new(DatabaseStore, common::hasher(), policy.clone()).unwrap();
-        if let Err(disagreement) = common::play(&engine, &steps).await {
-            panic!("case {case}: {disagreement}\npolicy: {policy:#?}\nsteps: {steps:#?}");
-        }
-    }
 
     Ok(())
 }

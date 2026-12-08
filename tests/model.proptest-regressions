@@ -1,8 +1,0 @@
-# Seeds for failure cases proptest has generated in the past. It is
-# automatically read and these particular cases re-run before any
-# novel cases are generated.
-#
-# It is recommended to check this file in to source control so that
-# everyone who runs the test benefits from these saved cases.
-cc d2cbc1fd79ae0bc7c20e63f42d1eff5349e8f0a75f1f35596fc9ebbafd0d9e5a # shrinks to policy = Policy { code_length: 6, alphabet: "ABCDEFGHJKMNPQRSTUVWXYZ23456789", ttl: 272, max_attempts: 2, links: true, redemption: Once, resend: ResendPolicy { cooldown_base: 0, cooldown_factor: 1, cooldown_max: 0, window: 100, max_sends: 1 } }, steps = [Issue((1, 0)), WrongCode((1, 0)), WrongCode((1, 0)), RightLink((1, 0))]
-cc 880c7abe83053cbf1719b0aa2d68878ccbd61f0236828f06b76e7d556a771c72 # shrinks to policy = Policy { code_length: 6, alphabet: "ABCDEFGHJKMNPQRSTUVWXYZ23456789", ttl: 168, max_attempts: 2, links: true, redemption: Once, resend: ResendPolicy { cooldown_base: 0, cooldown_factor: 1, cooldown_max: 0, window: 413, max_sends: 2 } }, steps = [Issue((0, 0)), Issue((0, 0)), RightCode((0, 0)), RightLink((0, 0))]

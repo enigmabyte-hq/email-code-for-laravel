@@ -29,7 +29,7 @@ Until 1.0, only the latest released version gets security fixes.
 - Redeeming a code or link without having received it, more than once, after it expired, or for another address or purpose.
 - Getting more guesses at a code than the configured limit, including by racing requests.
 - Recovering a code, a link token or the hashing key from what the crate stores, logs or returns.
-- Getting around the resend limits.
+- Getting around the send limits.
 - A configuration the crate accepts although it makes codes guessable.
 
 ## Out of scope

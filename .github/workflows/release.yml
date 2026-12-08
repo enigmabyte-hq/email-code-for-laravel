@@ -1,5 +1,5 @@
 # Runs when a GitHub release is PUBLISHED. It builds the crate file from the tagged commit with no
-# cache of any kind, tests it, and attaches to the release:
+# cache of any kind, tests it on all four databases, and attaches to the release:
 #   email-code-for-laravel-X.Y.Z.crate, its .sha256, and a build provenance attestation
 #   (check one with `gh attestation verify FILE --repo enigmabyte-hq/email-code-for-laravel`).
 #
@@ -39,7 +39,25 @@ jobs:
                 ports: ['5432:5432']
                 options: >-
                     --health-cmd "pg_isready -U postgres" --health-interval 5s
-                    --health-timeout 5s --health-retries 10
+                    --health-timeout 5s --health-retries 30
+            mysql:
+                image: mysql:9.7@sha256:b0007ee20ed1ad58819dda860ec0c5959bb649f2bcfaf5f772ba568a7b950afb
+                env:
+                    MYSQL_ROOT_PASSWORD: password
+                    MYSQL_DATABASE: email_code
+                ports: ['3306:3306']
+                options: >-
+                    --health-cmd "mysqladmin ping -h 127.0.0.1 -ppassword" --health-interval 5s
+                    --health-timeout 5s --health-retries 30
+            mariadb:
+                image: mariadb:12.3@sha256:627879448e584e4483ca080e2278c504e222324a745185b4e313a4e9a5ae3bba
+                env:
+                    MARIADB_ROOT_PASSWORD: password
+                    MARIADB_DATABASE: email_code
+                ports: ['3307:3306']
+                options: >-
+                    --health-cmd "healthcheck.sh --connect --innodb_initialized" --health-interval 5s
+                    --health-timeout 5s --health-retries 30
         env:
             TAG: ${{ github.event.release.tag_name }}
         steps:
@@ -63,11 +81,20 @@ jobs:
 
             - run: cargo fmt --check
             - run: cargo clippy --locked --all-targets -- -D warnings
-            - run: cargo test --locked
-            - run: cargo test --locked --test package
+            - name: Test on SQLite
+              run: cargo test --locked
+            - name: Test on PostgreSQL
+              run: cargo test --locked
               env:
                   DATABASE_URL: postgres://postgres:password@127.0.0.1:5432/email_code
-            - run: cargo test --locked --no-default-features
+            - name: Test on MySQL
+              run: cargo test --locked
+              env:
+                  DATABASE_URL: mysql://root:password@127.0.0.1:3306/email_code
+            - name: Test on MariaDB
+              run: cargo test --locked
+              env:
+                  DATABASE_URL: mariadb://root:password@127.0.0.1:3307/email_code
 
             - name: Package
               run: |

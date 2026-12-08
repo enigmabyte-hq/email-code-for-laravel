@@ -28,19 +28,20 @@ Your application keeps the parts that are specific to it: the pages, the email, 
 
 - **Nothing redeemable is stored.** The database holds an HMAC-SHA-256 of each code and link token, under a key derived from `APP_KEY`. A copy of the database alone can't reveal a code or confirm a guess. Hashes are cleared as soon as the code is used, replaced or locked out.
 - **Codes can't be guessed.** By default a code is 6 characters from 31 (no `0`/`O` or `1`/`I`/`L`), valid for 15 minutes, and burned after 5 wrong tries: about a 1 in 177 million chance for a guesser. The application **refuses to boot** with settings that give a guesser better than 1 in a million, so a 6-digit numeric code is rejected, with the length that would pass.
-- **Attempts are counted before the code is compared**, in one atomic statement. Racing requests can't get extra guesses.
-- **Single use.** Redeeming is one conditional update; of two requests with the same code, exactly one wins. A new email closes the previous one.
+- **Attempts are counted under a row lock.** The newest challenge is locked while a guess is checked and counted, so racing requests are handled one at a time and can't get extra guesses.
+- **Single use.** Redeeming happens under the same lock; of two requests with the same code, exactly one wins. A new email closes the previous one.
 - **Bound to the address and purpose.** A code only works for the email it was sent to and for the purpose it was issued for (sign-in, account deletion, and so on).
-- **Resend limits.** One address can be sent a new code after 30 seconds, then 60, 120 and so on up to 15 minutes, and at most 5 times an hour. On PostgreSQL an advisory lock makes the check and the send one step.
+- **Send limits.** One address can be sent a new code 30 seconds after the last one, and about 5 an hour. These use Laravel's own rate limiter, so they live in your cache store.
+- **Look-alike addresses stay apart.** Rows are found by a keyed hash of the address and purpose, never by comparing the address as text, so a database that ignores case or accents (MySQL and MariaDB by default) can't hand one person's code to `josé@` when it was sent to `jose@`.
 - **One answer for every failure.** `Verdict::Rejected` carries the reason for your logs; show the person `Rejection::MESSAGE` whatever it was.
-- **Constant-time comparison**, operating-system randomness with rejection sampling (no character is likelier than another), secrets redacted from `Debug` output and zeroed when dropped, and `unsafe` code forbidden crate-wide.
+- **Constant-time comparison**, operating-system randomness through Laravel's `str::random` (no character is likelier than another), secrets redacted from `Debug` output and zeroed when dropped, and `unsafe` code forbidden crate-wide.
 - **Magic links carry 256 random bits** and are redeemed only when you call `verify_link`, which you do from a `POST`. See [Magic links](#magic-links).
 
 It does not rate-limit by IP address, send email, or know whether an account exists. See [What you still need to do](#what-you-still-need-to-do).
 
 ## Installation
 
-Requires Rust 1.99, Laravel for Rust 0.2, and PostgreSQL or SQLite. MySQL and MariaDB are not supported, because they lack `UPDATE ... RETURNING`.
+Requires Rust 1.99 and Laravel for Rust 0.2. It works on every database Laravel does: PostgreSQL, MySQL, MariaDB and SQLite.
 
 ```toml
 [dependencies]
@@ -140,16 +141,13 @@ codes.issue(&email, &deleting).await?;
 | `EMAIL_CODE_MAX_ATTEMPTS` | `5` | Wrong codes before the challenge is burned |
 | `EMAIL_CODE_LINKS` | `false` | Also issue a magic-link token |
 | `EMAIL_CODE_EACH_SECRET_ONCE` | `false` | Let the code and the link each work once |
-| `EMAIL_CODE_RESEND_COOLDOWN` | `30` | Seconds before a second send to the same address |
-| `EMAIL_CODE_RESEND_COOLDOWN_FACTOR` | `2` | What the wait is multiplied by for each further send |
-| `EMAIL_CODE_RESEND_COOLDOWN_MAX` | `900` | Longest wait between two sends, in seconds |
-| `EMAIL_CODE_RESEND_WINDOW` | `3600` | Rolling window that caps sends, in seconds |
-| `EMAIL_CODE_RESEND_MAX` | `5` | Sends to one address per window |
+| `EMAIL_CODE_SEND_COOLDOWN` | `30` | Seconds before another send to the same address (`0` turns it off) |
+| `EMAIL_CODE_SENDS_PER_HOUR` | `5` | Sends to one address per hour (`0` turns it off) |
 | `EMAIL_CODE_PRUNE` | `true` | Schedule `email-code:purge` hourly |
 
 Or set them in code with `config.section_mut::<EmailCodeConfig>()` in `with_config`. Whichever way, the boot check applies: codes must give a guesser no better than 1 chance in 1,000,000 across all allowed attempts, and that floor is not configurable.
 
-`EmailCodes` runs its queries on whichever connection is the default where you call it, so it joins your transaction and follows `db::using_connection(..)`.
+`EmailCodes` runs its queries on whichever connection is the default where you call it, so it joins your transaction and follows `db::using_connection(..)`. Don't roll that transaction back after a rejection, or the wrong attempt it counted is forgotten.
 
 ## What you still need to do
 
@@ -157,21 +155,20 @@ Or set them in code with `config.section_mut::<EmailCodeConfig>()` in `with_conf
 - **Trim the email.** Say what the code is for, that it expires, and that nobody from your service will ask for it. Don't put the code in the subject line if you send links too.
 - **Regenerate the session** when you log the person in, and check that your login path does.
 - **Keep `APP_KEY` secret and stable.** Rotating it invalidates the codes in flight, which only costs people a new email.
-- **Treat the stored email as personal data.** `email_code_challenges` holds each address that asked for a code, for up to an hour after the last request. Keep `email-code:purge` scheduled.
-
-## Using the core without Laravel
-
-With `default-features = false` the crate has no framework dependency. Implement `Store` for your database (seven small, individually atomic operations) and drive `Engine` yourself with a `Hasher` and a `Policy`. `MemoryStore` is included for tests.
+- **Treat the stored email as personal data.** `email_code_challenges` holds each address that asked for a code, until the challenge expires and the next hourly purge runs. Keep `email-code:purge` scheduled.
 
 ## How it is tested
 
-- **Property-based tests** (`proptest`) cover the pieces: every code character is equally likely, typed codes normalise the same way however they are spaced, a policy passes exactly when its keyspace is large enough, and no schedule of requests gets past the resend limits.
-- **Model-based tests** play thousands of random sequences of sends, right and wrong codes, codes from older emails or other addresses, link opens, waits and purges against both the engine and a small reference model written straight from the rules above. They must agree at every step. The same sequences run through the real SQL on SQLite and PostgreSQL.
+- **Property-based tests** (`proptest`) cover the pieces: every code character is equally likely, typed codes normalise the same way however they are spaced, hashes are bound to the address and purpose, and settings pass exactly when codes can't be guessed.
+- **Model-based tests** play random sequences of sends, right and wrong codes, codes from older emails or other addresses, link opens, waits and purges against the real service and a small reference model written straight from the rules above. They must agree at every step.
+- **Database differences are tested, not assumed.** The whole suite runs in CI once each on SQLite, PostgreSQL, MySQL and MariaDB, so the same random sequences must give the same answers on all four. Two more properties aim at where databases differ: addresses that some collations treat as equal (accents, case, look-alike letters) never share a challenge, and any address, purpose and expiry time comes back exactly as it went in.
 
 ```shell
-cargo test                                   # SQLite
-DATABASE_URL=postgres://... cargo test       # PostgreSQL
-cargo test --no-default-features             # the framework-free core
+cargo test                                          # SQLite
+DATABASE_URL=postgres://... cargo test              # PostgreSQL
+DATABASE_URL=mysql://... cargo test                 # MySQL
+DATABASE_URL=mariadb://... cargo test               # MariaDB
+EMAIL_CODE_TEST_CASES=2000 cargo test --test model  # a longer random run
 ```
 
 ## Security

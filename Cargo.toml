@@ -11,29 +11,19 @@ keywords = ["laravel", "authentication", "passwordless", "otp", "magic-link"]
 categories = ["authentication", "web-programming"]
 include = ["src/**", "database/migrations/**", "build.rs", "Cargo.toml", "README.md", "SECURITY.md", "LICENSE-MIT", "LICENSE-APACHE", "NOTICE"]
 
-[features]
-default = ["laravel"]
-# The Laravel for Rust package: service provider, configuration, migration, storage and prune command.
-# Without it the crate is the framework-free core, which needs a `Store` of your own.
-laravel = ["dep:laravel-rust"]
-
 [dependencies]
-getrandom = "0.4"
+laravel-rust = { version = "0.2", default-features = false, features = ["database"] }
+# Laravel for Rust has no public keyed hash, so HMAC comes from the crates it uses itself.
 hmac = "0.13"
 sha2 = "0.11"
 subtle = "2.6"
 thiserror = "2"
-zeroize = "1.8"
-laravel-rust = { version = "0.2", default-features = false, features = ["database"], optional = true }
+zeroize = { version = "1.8", features = ["derive"] }
 
 [dev-dependencies]
-laravel-rust = { version = "0.2", default-features = false, features = ["database-sqlite", "database-postgres"] }
+# A package has no database driver of its own. The tests bring every driver, and choose by DATABASE_URL.
+laravel-rust = { version = "0.2", default-features = false, features = ["database-sqlite", "database-postgres", "database-mysql"] }
 proptest = "1"
-tokio = { version = "1", features = ["rt", "macros"] }
-
-[[test]]
-name = "package"
-required-features = ["laravel"]
 
 [lints.rust]
 unsafe_code = "forbid"
@@ -44,4 +34,3 @@ pedantic = { level = "warn", priority = -1 }
 module_name_repetitions = "allow"
 missing_errors_doc = "allow"
 missing_panics_doc = "allow"
-unused_async_trait_impl = "allow"

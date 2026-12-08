@@ -1,25 +1,179 @@
-//! Model-based tests: random sequences of sends, guesses, link opens, waits and purges must leave
-//! the engine and the reference model in agreement at every step.
+//! Model-based and property-based tests through the real database.
+//!
+//! Every test here runs on whichever database `DATABASE_URL` names, and CI runs the file once per
+//! supported database, so a difference between them shows up as a disagreement with the model.
 
 mod common;
 
-use email_code_for_laravel::{Engine, MemoryStore};
+use email_code_for_laravel::{Challenge, Email, EmailCodeConfig, EmailCodes, Issue, Purpose, Rejection, Verdict};
+use laravel::db;
+use laravel::foundation::ApplicationBuilder;
 use proptest::prelude::*;
+use proptest::strategy::{Strategy, ValueTree};
+use proptest::test_runner::{Config, TestRunner};
 
-fn block_on<T>(future: impl Future<Output = T>) -> T {
-    tokio::runtime::Builder::new_current_thread()
-        .build()
-        .unwrap()
-        .block_on(future)
+/// How many random cases each test plays. Raise it with `EMAIL_CODE_TEST_CASES` for a longer run.
+fn cases() -> u32 {
+    std::env::var("EMAIL_CODE_TEST_CASES")
+        .ok()
+        .and_then(|cases| cases.parse().ok())
+        .unwrap_or(150)
 }
 
-proptest! {
-    #![proptest_config(ProptestConfig::with_cases(2000))]
+fn runner() -> TestRunner {
+    TestRunner::new(Config::default())
+}
 
-    #[test]
-    fn the_engine_agrees_with_the_model(policy in common::policies(), steps in common::steps()) {
-        let engine = Engine::new(MemoryStore::new(), common::hasher(), policy).unwrap();
+/// An application with the send limits off, for tests that send to one address many times.
+fn unthrottled() -> ApplicationBuilder {
+    common::configure().with_envs([("EMAIL_CODE_SEND_COOLDOWN", "0"), ("EMAIL_CODE_SENDS_PER_HOUR", "0")])
+}
 
-        block_on(common::play(&engine, &steps)).map_err(TestCaseError::fail)?;
+async fn sent(codes: &EmailCodes, email: &Email, purpose: &Purpose) -> Challenge {
+    match codes.issue(email, purpose).await.unwrap() {
+        Issue::Sent(challenge) => challenge,
+        Issue::Throttled(wait) => panic!("throttled although the send limits are off: {wait:?}"),
     }
+}
+
+/// Random sequences of sends, guesses, link opens, waits and purges leave the service and the
+/// reference model in agreement at every step.
+#[laravel::test]
+async fn the_service_agrees_with_the_model() {
+    let mut runner = runner();
+    let inputs = (common::settings(), common::steps());
+
+    for case in 0..cases() {
+        let (settings, steps) = inputs.new_tree(&mut runner).unwrap().current();
+        let app = common::configure()
+            .with_config({
+                let settings = settings.clone();
+                move |config, _| *config.section_mut::<EmailCodeConfig>() = settings.clone()
+            })
+            .create();
+
+        app.scope(async || {
+            app.freeze_time();
+            let codes = app.resolve::<EmailCodes>().await;
+
+            if let Err(disagreement) = common::play(&app, &codes, &steps).await {
+                panic!("case {case}: {disagreement}\nsettings: {settings:#?}\nsteps: {steps:#?}");
+            }
+        })
+        .await;
+    }
+}
+
+/// Addresses a database may compare as equal: the same letters with and without accents, in
+/// other scripts' look-alikes, or with trailing characters some collations ignore.
+fn look_alike_addresses() -> impl Strategy<Value = (String, String)> {
+    let variants = prop::sample::select(vec![
+        ("jose", "josé"),
+        ("strasse", "straße"),
+        ("resume", "résumé"),
+        ("istanbul", "ıstanbul"),
+        ("alpha", "аlpha"),
+        ("zoe", "zoë"),
+        ("angstrom", "ångström"),
+        ("abc", "ａｂｃ"),
+        ("cafe", "cafe\u{301}"),
+        ("user", "user\u{200b}"),
+        ("o", "ø"),
+        ("ae", "æ"),
+    ]);
+
+    (variants, "[a-z]{1,10}", any::<bool>()).prop_map(|((plain, marked), domain, in_domain)| {
+        if in_domain {
+            (format!("{domain}@{plain}.test"), format!("{domain}@{marked}.test"))
+        } else {
+            (format!("{plain}@{domain}.test"), format!("{marked}@{domain}.test"))
+        }
+    })
+}
+
+/// MySQL and MariaDB compare text without regard to accents or case by default, and PostgreSQL
+/// and SQLite compare it exactly. Whatever the database does, a challenge for one address is
+/// invisible to a look-alike address: it can't redeem it, use up its attempts or replace it.
+#[laravel::test]
+async fn look_alike_addresses_never_share_a_challenge() {
+    let app = unthrottled().create();
+    let sign_in = Purpose::sign_in();
+    let mut runner = runner();
+    let inputs = look_alike_addresses();
+
+    app.scope(async || {
+        let codes = app.resolve::<EmailCodes>().await;
+
+        for _ in 0..cases() {
+            let (first, second) = inputs.new_tree(&mut runner).unwrap().current();
+            let (first, second) = (Email::parse(&first).unwrap(), Email::parse(&second).unwrap());
+            assert_ne!(first, second);
+            db::table("email_code_challenges").delete().await.unwrap();
+
+            let code = sent(&codes, &first, &sign_in).await.code;
+            let code = code.expose();
+
+            // The look-alike has no challenge of its own, so nothing it does is counted anywhere.
+            for _ in 0..10 {
+                let verdict = codes.verify_code(&second, &sign_in, code).await.unwrap();
+                assert_eq!(
+                    verdict,
+                    Verdict::Rejected(Rejection::NoChallenge),
+                    "{first} and {second}"
+                );
+            }
+
+            // A challenge sent to the look-alike doesn't replace the first address's.
+            let other = sent(&codes, &second, &sign_in).await.code;
+            assert_eq!(
+                codes.verify_code(&second, &sign_in, code).await.unwrap().is_accepted(),
+                other.expose() == code,
+                "{first} and {second}"
+            );
+            let verdict = codes.verify_code(&first, &sign_in, code).await.unwrap();
+            assert_eq!(
+                verdict,
+                Verdict::Accepted {
+                    email: first.clone(),
+                    purpose: sign_in.clone()
+                }
+            );
+        }
+    })
+    .await;
+}
+
+/// What goes into the table comes back unchanged on every database: addresses of any script and
+/// length, and expiry times anywhere a clock could be.
+#[laravel::test]
+async fn links_return_the_exact_address_and_purpose_on_every_database() {
+    let app = unthrottled().with_env("EMAIL_CODE_LINKS", "true").create();
+    let mut runner = runner();
+    let inputs = (
+        "\\PC{1,60}",
+        "[\\p{L}\\p{N}.-]{1,180}",
+        "[a-z0-9_-]{1,64}",
+        0_i64..=4_000_000_000,
+    );
+
+    app.scope(async || {
+        let codes = app.resolve::<EmailCodes>().await;
+
+        for _ in 0..cases() {
+            let (local, domain, purpose, at) = inputs.new_tree(&mut runner).unwrap().current();
+            let Ok(email) = Email::parse(&format!("{local}@{domain}")) else {
+                continue;
+            };
+            let purpose = Purpose::new(&purpose).unwrap();
+            app.travel_to(laravel::time::Timestamp::from_second(at).unwrap());
+
+            let challenge = sent(&codes, &email, &purpose).await;
+            assert_eq!(challenge.expires_at.as_second(), at + 900);
+
+            let link = challenge.link.expect("links are on");
+            let verdict = codes.verify_link(link.expose()).await.unwrap();
+            assert_eq!(verdict, Verdict::Accepted { email, purpose });
+        }
+    })
+    .await;
 }

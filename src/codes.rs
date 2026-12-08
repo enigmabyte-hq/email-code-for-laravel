@@ -1,0 +1,320 @@
+//! Issuing and redeeming challenges.
+
+use laravel::config::Config;
+use laravel::crypt::Encrypter;
+use laravel::db::{self, col, values};
+use laravel::prelude::*;
+use laravel::rate_limit::{self, Limit, TooManyAttempts};
+use laravel::time::Timestamp;
+
+use crate::config::EmailCodeConfig;
+use crate::identity::{Email, Purpose};
+use crate::secret::{Code, Hasher, LinkToken};
+
+const TABLE: &str = "email_code_challenges";
+
+/// The secrets of a challenge that was just issued. This is the only time they exist in the clear:
+/// put them in the email and drop them.
+#[derive(Debug)]
+pub struct Challenge {
+    /// The code to show.
+    pub code: Code,
+    /// The token to build the magic link from, when links are turned on.
+    pub link: Option<LinkToken>,
+    /// When both stop working.
+    pub expires_at: Timestamp,
+}
+
+/// What came of asking for a challenge.
+#[derive(Debug)]
+pub enum Issue {
+    /// It was saved. Send it.
+    Sent(Challenge),
+    /// The address was sent one too recently or too often. Nothing was saved.
+    Throttled(TooManyAttempts),
+}
+
+/// Why a code or link was not accepted.
+///
+/// This is for logs and metrics. Show the person [`Rejection::MESSAGE`] whatever the reason, so the
+/// reply doesn't tell a guesser which part was wrong.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rejection {
+    /// The code or link doesn't match.
+    Wrong,
+    /// The challenge ran out of time.
+    Expired,
+    /// Too many wrong codes were tried and the challenge was burned.
+    LockedOut,
+    /// It was redeemed before, or a newer email replaced it.
+    AlreadyUsed,
+    /// There is no challenge for this address and purpose.
+    NoChallenge,
+}
+
+impl Rejection {
+    /// The one message to show for every rejection.
+    pub const MESSAGE: &'static str = "This code is invalid or has expired. Request a new one.";
+}
+
+/// Whether a code or link was accepted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    /// It was, and can't be used again. The address and purpose are the ones it was issued for.
+    Accepted {
+        /// The proven address.
+        email: Email,
+        /// What the challenge allows.
+        purpose: Purpose,
+    },
+    /// It wasn't.
+    Rejected(Rejection),
+}
+
+impl Verdict {
+    /// Whether the code or link was accepted.
+    #[must_use]
+    pub fn is_accepted(&self) -> bool {
+        matches!(self, Self::Accepted { .. })
+    }
+}
+
+#[derive(db::FromRow)]
+struct Row {
+    id: i64,
+    email: String,
+    purpose: String,
+    code_hash: Option<String>,
+    attempts: i64,
+    expires_at: i64,
+}
+
+/// Issues and redeems challenges in the application's database, on the application's clock.
+///
+/// Queries run on whichever connection is the default where you call a method, and join a
+/// transaction that is open there. Don't roll that transaction back after a rejection: the wrong
+/// attempt it counted would be forgotten.
+#[derive(Clone, Debug)]
+pub struct EmailCodes {
+    config: EmailCodeConfig,
+    hasher: Hasher,
+}
+
+impl EmailCodes {
+    pub(crate) fn from_config(config: &Config) -> laravel::Result<Self> {
+        let fail = |error: &dyn std::fmt::Display| laravel::abort_with(500, format!("email-code-for-laravel: {error}"));
+        let settings = config.section::<EmailCodeConfig>().clone();
+        settings.validate().map_err(|error| fail(&error))?;
+        let encrypter = Encrypter::from_config(&config.app).map_err(|error| fail(&error))?;
+
+        Ok(Self {
+            config: settings,
+            hasher: Hasher::new(encrypter.key()),
+        })
+    }
+
+    /// The settings in force.
+    #[must_use]
+    pub fn config(&self) -> &EmailCodeConfig {
+        &self.config
+    }
+
+    /// Makes a new challenge for the address and closes any earlier one, unless it was sent one
+    /// too recently or too often. Send the returned code (and link) yourself.
+    pub async fn issue(&self, email: &Email, purpose: &Purpose) -> laravel::Result<Issue> {
+        if let Err(throttled) = self.take_a_send(email, purpose).await? {
+            return Ok(Issue::Throttled(throttled));
+        }
+
+        let code = Code::generate(&self.config);
+        let link = self.config.links.then(LinkToken::generate);
+        let code_hash = self.hasher.code(email, purpose, &code);
+        let link_hash = link.as_ref().map(|link| self.hasher.link(link));
+        let recipient = self.hasher.recipient(email, purpose);
+        let expires_at = laravel::now().timestamp().as_second() + i64::from(self.config.ttl);
+
+        db::transaction(async |_| {
+            db::table(TABLE)
+                .filter(col("recipient").eq(recipient.as_str()))
+                .filter(col("code_hash").is_not_null() | col("link_hash").is_not_null())
+                .update(values! { code_hash: None::<String>, link_hash: None::<String> })
+                .await?;
+
+            db::table(TABLE)
+                .insert(values! {
+                    recipient: recipient.as_str(),
+                    email: email.as_str(),
+                    purpose: purpose.as_str(),
+                    code_hash: code_hash.as_str(),
+                    link_hash: link_hash.as_deref(),
+                    attempts: 0_i64,
+                    expires_at: expires_at,
+                })
+                .await?;
+
+            Ok(())
+        })
+        .await?;
+
+        Ok(Issue::Sent(Challenge {
+            code,
+            link,
+            expires_at: Timestamp::from_second(expires_at)?,
+        }))
+    }
+
+    /// Redeems what a person typed as the code sent to the address. Spaces, hyphens and lowercase
+    /// are fine.
+    ///
+    /// The newest challenge is locked while it is checked, so racing guesses are counted one at a
+    /// time and can't get more tries than allowed, and a code can't be redeemed twice.
+    pub async fn verify_code(&self, email: &Email, purpose: &Purpose, input: &str) -> laravel::Result<Verdict> {
+        let now = laravel::now().timestamp().as_second();
+        let max_attempts = i64::from(self.config.max_attempts);
+        let typed = Code::from_input(input, &self.config);
+        // Rows are found by a keyed hash of the address and purpose, never by the address itself,
+        // so a database that compares text loosely can't mix up two addresses.
+        let recipient = self.hasher.recipient(email, purpose);
+
+        let rejection = db::transaction(async |_| {
+            let newest: Option<Row> = db::table(TABLE)
+                .filter(col("recipient").eq(recipient.as_str()))
+                .order_by(col("id").desc())
+                .lock_for_update()
+                .first()
+                .await?;
+
+            let Some(row) = newest else {
+                return Ok(Some(Rejection::NoChallenge));
+            };
+            if row.attempts >= max_attempts {
+                return Ok(Some(Rejection::LockedOut));
+            }
+            let Some(code_hash) = row.code_hash else {
+                return Ok(Some(Rejection::AlreadyUsed));
+            };
+            if row.expires_at <= now {
+                return Ok(Some(Rejection::Expired));
+            }
+
+            let attempts = row.attempts + 1;
+            let challenge = db::table(TABLE).filter(col("id").eq(row.id));
+            let matches = typed
+                .as_ref()
+                .is_some_and(|code| self.hasher.code_matches(email, purpose, code, &code_hash));
+
+            if !matches {
+                if attempts >= max_attempts {
+                    challenge
+                        .update(values! { attempts: attempts, code_hash: None::<String>, link_hash: None::<String> })
+                        .await?;
+                } else {
+                    challenge.update(values! { attempts: attempts }).await?;
+                }
+
+                return Ok(Some(Rejection::Wrong));
+            }
+
+            if self.config.each_secret_once {
+                challenge
+                    .update(values! { attempts: attempts, code_hash: None::<String> })
+                    .await?;
+            } else {
+                challenge
+                    .update(values! { attempts: attempts, code_hash: None::<String>, link_hash: None::<String> })
+                    .await?;
+            }
+
+            Ok(None)
+        })
+        .await?;
+
+        Ok(match rejection {
+            Some(rejection) => Verdict::Rejected(rejection),
+            None => Verdict::Accepted {
+                email: email.clone(),
+                purpose: purpose.clone(),
+            },
+        })
+    }
+
+    /// Redeems a magic-link token. The verdict names the address and purpose the link was sent for.
+    ///
+    /// Call this from a `POST` the person makes on purpose, never from the `GET` the email links
+    /// to: mail scanners and browsers follow links on their own and would spend it.
+    pub async fn verify_link(&self, input: &str) -> laravel::Result<Verdict> {
+        let Some(token) = LinkToken::from_input(input) else {
+            return Ok(Verdict::Rejected(Rejection::Wrong));
+        };
+        let link_hash = self.hasher.link(&token);
+        let now = laravel::now().timestamp().as_second();
+
+        let redeemed = db::transaction(async |_| {
+            let open: Option<Row> = db::table(TABLE)
+                .filter(col("link_hash").eq(link_hash.as_str()) & col("expires_at").gt(now))
+                .lock_for_update()
+                .first()
+                .await?;
+
+            let Some(row) = open else { return Ok(None) };
+            let challenge = db::table(TABLE).filter(col("id").eq(row.id));
+
+            if self.config.each_secret_once {
+                challenge.update(values! { link_hash: None::<String> }).await?;
+            } else {
+                challenge
+                    .update(values! { link_hash: None::<String>, code_hash: None::<String> })
+                    .await?;
+            }
+
+            Ok(Some((row.email, row.purpose)))
+        })
+        .await?;
+
+        let Some((email, purpose)) = redeemed else {
+            return Ok(Verdict::Rejected(Rejection::Wrong));
+        };
+        let stored = |what| laravel::abort_with(500, format!("{TABLE} holds an unusable {what}"));
+
+        Ok(Verdict::Accepted {
+            email: Email::parse(&email).map_err(|_| stored("email"))?,
+            purpose: Purpose::new(&purpose).map_err(|_| stored("purpose"))?,
+        })
+    }
+
+    /// Deletes challenges that have expired, and returns how many.
+    pub async fn purge(&self) -> laravel::Result<u64> {
+        let now = laravel::now().timestamp().as_second();
+
+        db::table(TABLE).filter(col("expires_at").le(now)).delete().await
+    }
+
+    /// Counts one email against the address's limits, through the framework's rate limiter.
+    async fn take_a_send(&self, email: &Email, purpose: &Purpose) -> laravel::Result<Result<(), TooManyAttempts>> {
+        let recipient = self.hasher.recipient(email, purpose);
+        let hourly = (self.config.sends_per_hour > 0).then(|| {
+            (
+                format!("email-code:hourly:{recipient}"),
+                Limit::per_hour(self.config.sends_per_hour),
+            )
+        });
+        let cooldown = (self.config.send_cooldown > 0).then(|| {
+            let wait = i64::from(self.config.send_cooldown).seconds();
+            (format!("email-code:cooldown:{recipient}"), Limit::per(1, wait))
+        });
+
+        // Look before counting, so an email refused by one limit doesn't use up the other.
+        for (key, limit) in hourly.iter().chain(&cooldown) {
+            if let Err(throttled) = rate_limit::check(key, *limit).await? {
+                return Ok(Err(throttled));
+            }
+        }
+        for (key, limit) in hourly.iter().chain(&cooldown) {
+            if let Err(throttled) = rate_limit::attempt(key, *limit).await? {
+                return Ok(Err(throttled));
+            }
+        }
+
+        Ok(Ok(()))
+    }
+}
