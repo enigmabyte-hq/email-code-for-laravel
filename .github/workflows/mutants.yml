@@ -1,8 +1,9 @@
 # Mutation testing: changes the code one small piece at a time and expects a test to fail each
 # time, so a security check can't be weakened without the suite noticing.
 #
-# It takes a while (roughly 40 minutes with two parallel builds, which is what fits on the runner's disk), so it doesn't run on every push. Start it by hand from the Actions
-# tab, on main, before publishing a release.
+# It takes a while (roughly 40 minutes with two parallel builds, which is what fits on the
+# runner's disk), so it doesn't run on every push. Start it by hand from the Actions tab, on main,
+# before publishing a release.
 #
 # It installs a third-party tool, so it is kept out of the release workflow entirely. That
 # workflow only checks that a run of this one passed on the commit being released, and refuses
@@ -20,6 +21,9 @@ env:
     CARGO_MUTANTS_VERSION: '27.1.0'
     CARGO_TERM_COLOR: always
     CARGO_INCREMENTAL: 0
+    # Each parallel build keeps its own target directory. Without debug info they are much smaller
+    # and link faster, and the tests behave the same.
+    CARGO_PROFILE_DEV_DEBUG: 0
 
 jobs:
     mutants:
