@@ -18,6 +18,7 @@ concurrency:
 env:
     RUST_VERSION: '1.100.1' # keep in step with release.yml
     MSRV: '1.99.0' # keep in step with rust-version in Cargo.toml
+    CARGO_MUTANTS_VERSION: '27.1.0'
     CARGO_TERM_COLOR: always
     CARGO_INCREMENTAL: 0
 
@@ -96,6 +97,26 @@ jobs:
                   cargo test --locked
               env:
                   DATABASE_URL: ${{ matrix.url }}
+
+    # Changes the code one small piece at a time and expects a test to fail each time, so a
+    # security check can't be weakened without the suite noticing. Slow, so it runs beside the rest.
+    mutants:
+        runs-on: ubuntu-26.04
+        timeout-minutes: 90
+        steps:
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  persist-credentials: false
+            - name: Rust toolchain (exact version, via the runner's rustup)
+              run: |
+                  rustup toolchain install "$RUST_VERSION" --profile minimal
+                  rustup default "$RUST_VERSION"
+            - name: cargo-mutants (exact version, built from its own lockfile)
+              run: cargo install --locked --version "$CARGO_MUTANTS_VERSION" cargo-mutants
+            - run: cargo mutants --no-shuffle -j 4
+            - name: Show what survived
+              if: failure()
+              run: cat mutants.out/missed.txt mutants.out/timeout.txt
 
     msrv:
         runs-on: ubuntu-26.04

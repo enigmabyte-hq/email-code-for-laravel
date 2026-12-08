@@ -162,7 +162,6 @@ impl EmailCodes {
         db::transaction(async |_| {
             db::table(TABLE)
                 .filter(col("recipient").eq(recipient.as_str()))
-                .filter(col("code_hash").is_not_null() | col("link_hash").is_not_null())
                 .update(values! { code_hash: None::<String>, link_hash: None::<String> })
                 .await?;
 

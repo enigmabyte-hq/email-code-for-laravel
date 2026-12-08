@@ -56,7 +56,13 @@ impl Code {
 
         // The framework's random strings are uniform over letters and digits. Keeping only the
         // characters of the alphabet, as drawn, leaves each of them equally likely.
-        while code.len() < config.code_length {
+        // A working random source fills any allowed code long before this many draws. One that
+        // doesn't is broken, and failing the request is better than spinning or a weak code.
+        for _ in 0..1_000 {
+            if code.len() == config.code_length {
+                return Self(code);
+            }
+
             let missing = config.code_length - code.len();
             code.extend(
                 random(64)
@@ -66,7 +72,7 @@ impl Code {
             );
         }
 
-        Self(code)
+        panic!("the random source gave no characters a code can use");
     }
 
     /// What a person typed, as the code it would be: spaces and hyphens dropped, letters

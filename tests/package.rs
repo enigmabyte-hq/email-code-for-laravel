@@ -256,6 +256,36 @@ async fn the_code_and_link_can_each_work_once() -> laravel::Result<()> {
 }
 
 #[laravel::test]
+async fn a_new_email_closes_a_link_whose_code_was_already_used() -> laravel::Result<()> {
+    let app = configure()
+        .with_envs([
+            ("EMAIL_CODE_LINKS", "true"),
+            ("EMAIL_CODE_EACH_SECRET_ONCE", "true"),
+            ("EMAIL_CODE_SEND_COOLDOWN", "0"),
+        ])
+        .create();
+
+    app.scope(async || {
+        let codes = app.resolve::<EmailCodes>().await;
+        let first = send(&codes, &ada()).await;
+        let (code, link) = (first.code.expose(), first.link.as_ref().expect("links are on"));
+
+        assert!(
+            codes
+                .verify_code(&ada(), &Purpose::sign_in(), code)
+                .await?
+                .is_accepted()
+        );
+        send(&codes, &ada()).await;
+
+        assert_eq!(codes.verify_link(link.expose()).await?, rejected(Rejection::Wrong));
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
 async fn guessable_settings_stop_the_application_from_booting() {
     let error = configure()
         .with_envs([("EMAIL_CODE_ALPHABET", "0123456789"), ("EMAIL_CODE_LENGTH", "6")])

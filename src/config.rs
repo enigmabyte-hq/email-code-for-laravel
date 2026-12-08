@@ -11,7 +11,7 @@ pub const DEFAULT_ALPHABET: &str = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
 pub const MINIMUM_SAFETY_FACTOR: u128 = 1_000_000;
 
 /// The longest a challenge may stay redeemable, in seconds.
-pub const MAXIMUM_TTL: u32 = 24 * 60 * 60;
+pub const MAXIMUM_TTL: u32 = 86_400;
 
 /// The package's settings, read from the environment. Override any of them in `with_config`.
 #[derive(Clone, Debug, PartialEq, Eq, Section)]
@@ -197,6 +197,22 @@ mod tests {
     }
 
     #[test]
+    fn a_keyspace_exactly_at_the_floor_passes() {
+        let digits = |max_attempts| EmailCodeConfig {
+            alphabet: "0123456789".to_owned(),
+            max_attempts,
+            ..EmailCodeConfig::default()
+        };
+
+        // Six digits are a million codes: enough for one attempt, and not for two.
+        assert_eq!(digits(1).validate(), Ok(()));
+        assert!(matches!(
+            digits(2).validate(),
+            Err(InsecureConfig::Guessable { needed: 7, .. })
+        ));
+    }
+
+    #[test]
     fn a_six_digit_numeric_code_is_refused() {
         let config = EmailCodeConfig {
             alphabet: "0123456789".to_owned(),
@@ -241,6 +257,22 @@ mod tests {
             InsecureConfig::CodeLength
         );
         assert_eq!(refusal(EmailCodeConfig { ttl: 0, ..defaults() }), InsecureConfig::Ttl);
+        // A day, written out, so the limit can't drift with the constant.
+        assert_eq!(
+            EmailCodeConfig {
+                ttl: 86_400,
+                ..defaults()
+            }
+            .validate(),
+            Ok(())
+        );
+        assert_eq!(
+            refusal(EmailCodeConfig {
+                ttl: 86_401,
+                ..defaults()
+            }),
+            InsecureConfig::Ttl
+        );
         assert_eq!(
             refusal(EmailCodeConfig {
                 ttl: MAXIMUM_TTL + 1,
