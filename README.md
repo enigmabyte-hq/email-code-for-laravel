@@ -150,6 +150,27 @@ codes.issue(&email, &deleting).await?;
 
 Or set them in code with `config.section_mut::<EmailCodeConfig>()` in `with_config`. Whichever way, the boot check applies: codes must give a guesser no better than 1 chance in 1,000,000 across all allowed attempts, and that floor is not configurable.
 
+Values from the environment can only be checked when the application starts. If you fix the alphabet, code length and attempts in code, `CodeRules` runs the same check when the application is compiled, so a weak combination fails the build:
+
+```rust
+use email_code_for_laravel::{CodeRules, EmailCodeConfig};
+
+const RULES: CodeRules<'static> = CodeRules {
+    alphabet: "0123456789",
+    code_length: 8,
+    max_attempts: 3,
+}
+.checked(); // six digits here would be a compile error
+
+Application::configure()
+    .with_config(|config| {
+        let settings = config.section_mut::<EmailCodeConfig>();
+        *settings = settings.clone().with_rules(RULES);
+    })
+```
+
+`EmailCodes::config()` returns the settings in force, and `EmailCodes::with_config(..)` gives the same service under other settings for one purpose.
+
 `EmailCodes` runs its queries on whichever connection is the default where you call it, so it joins your transaction and follows `db::using_connection(..)`. Don't roll that transaction back after a rejection, or the wrong attempt it counted is forgotten.
 
 ## What you still need to do
@@ -159,24 +180,6 @@ Or set them in code with `config.section_mut::<EmailCodeConfig>()` in `with_conf
 - **Regenerate the session** when you log the person in, and check that your login path does.
 - **Keep `APP_KEY` secret and stable.** Rotating it invalidates the codes in flight, which only costs people a new email.
 - **Treat the stored email as personal data.** `email_code_challenges` holds each address that asked for a code, until the challenge expires and the next hourly purge runs. Keep `email-code:purge` scheduled.
-
-## How it is tested
-
-Tests show the cases they cover, not the absence of bugs.
-
-- **Property-based tests** (`proptest`) cover the pieces: every code character is equally likely, typed codes normalise the same way however they are spaced, hashes are bound to the address and purpose, and settings pass exactly when they meet the guessing limit.
-- **Model-based tests** play random sequences of sends, right and wrong codes, codes from older emails or other addresses, link opens, waits and purges against the real service and a small reference model written straight from the rules above. They must agree at every step.
-- **A concurrency test** commits a challenge and lets many guesses and redemptions race on separate connections, checking that one redemption wins and no more guesses are counted than allowed. Removing the locking makes it fail.
-- **Mutation testing** (`cargo-mutants`, at a pinned version) changes the code one small piece at a time and expects a test to fail each time. A change that survives is behaviour no test pins down. It takes about 20 minutes, so it is a separate workflow started by hand before a release. The release workflow doesn't run it, but refuses to build unless it has passed on the commit being released.
-- **Database differences are tested.** The whole suite runs in CI once each on SQLite, PostgreSQL, MySQL and MariaDB, so the same random sequences must give the same answers on all four. Two more properties aim at where databases differ: addresses that some collations treat as equal (accents, case, look-alike letters) are checked not to share a challenge, and that any address, purpose and expiry time comes back exactly as it went in.
-
-```shell
-cargo test                                          # SQLite
-DATABASE_URL=postgres://... cargo test              # PostgreSQL
-DATABASE_URL=mysql://... cargo test                 # MySQL
-DATABASE_URL=mariadb://... cargo test               # MariaDB
-EMAIL_CODE_TEST_CASES=2000 cargo test --test model  # a longer random run
-```
 
 ## Security
 
