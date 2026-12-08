@@ -11,6 +11,10 @@ keywords = ["laravel", "authentication", "passwordless", "otp", "magic-link"]
 categories = ["authentication", "web-programming"]
 include = ["src/**", "database/migrations/**", "build.rs", "Cargo.toml", "README.md", "SECURITY.md", "LICENSE-MIT", "LICENSE-APACHE", "NOTICE"]
 
+# docs.rs builds with no database driver, which a Laravel for Rust package can't do.
+[package.metadata.docs.rs]
+cargo-args = ["--features", "laravel-rust/database-sqlite"]
+
 [dependencies]
 laravel-rust = { version = "0.2", default-features = false, features = ["database"] }
 # Laravel for Rust has no public keyed hash, so HMAC comes from the crates it uses itself.
