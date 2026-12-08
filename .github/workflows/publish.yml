@@ -1,0 +1,83 @@
+# Publishes one released version to crates.io. Started by hand from the Actions tab, on main,
+# with the tag of a GitHub release that is already published (run "Release" and publish its
+# draft first).
+#
+# No crates.io token is stored anywhere. crates.io Trusted Publishing hands this workflow a
+# short-lived token, and only when the run comes from this repository, this file and the
+# "release" environment, which waits for a reviewer's approval. That is set up once on crates.io
+# under the crate's Settings > Trusted Publishing: owner enigmabyte-hq, repository
+# email-code-for-laravel, workflow publish.yml, environment release.
+#
+# Before publishing it rebuilds the crate file from the tag and requires it to be byte-for-byte
+# the file attached to the GitHub release, so the two can't differ. A version on crates.io is
+# permanent: it can be yanked but never replaced.
+name: Publish to crates.io
+
+on:
+    workflow_dispatch:
+        inputs:
+            tag:
+                description: 'Tag of the published GitHub release, for example v0.1.1'
+                required: true
+                type: string
+
+permissions:
+    contents: read
+
+env:
+    RUST_VERSION: '1.100.1' # keep in step with release.yml
+    CARGO_TERM_COLOR: always
+    CARGO_INCREMENTAL: 0
+
+jobs:
+    publish:
+        runs-on: ubuntu-26.04
+        timeout-minutes: 15
+        environment: release
+        permissions:
+            contents: read
+            id-token: write # prove to crates.io which workflow this is
+        env:
+            TAG: ${{ inputs.tag }}
+        steps:
+            - name: Publish only from main, and only a vX.Y.Z tag
+              run: |
+                  [ "$GITHUB_REF" = "refs/heads/main" ] || { echo "::error::Run this workflow on main, not $GITHUB_REF"; exit 1; }
+                  echo "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$' || { echo "::error::$TAG is not vX.Y.Z"; exit 1; }
+                  echo "VERSION=${TAG#v}" >> "$GITHUB_ENV"
+
+            - name: Require a published release for the tag, and note its crate file's checksum
+              env:
+                  GH_TOKEN: ${{ github.token }}
+              run: |
+                  release=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG")
+                  [ "$(echo "$release" | jq -r '.draft')" = "false" ] || { echo "::error::Release $TAG is still a draft"; exit 1; }
+                  digest=$(echo "$release" | jq -r --arg name "email-code-for-laravel-$VERSION.crate" '.assets[] | select(.name == $name) | .digest')
+                  echo "$digest" | grep -Eq '^sha256:[0-9a-f]{64}$' || { echo "::error::Release $TAG has no crate file with a checksum"; exit 1; }
+                  echo "RELEASED_SHA256=${digest#sha256:}" >> "$GITHUB_ENV"
+
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  ref: refs/tags/${{ inputs.tag }}
+                  persist-credentials: false
+
+            - name: Rust toolchain (exact version, via the runner's rustup)
+              run: |
+                  rustup toolchain install "$RUST_VERSION" --profile minimal
+                  rustup default "$RUST_VERSION"
+
+            - name: Rebuild the crate file and require it to match the release
+              run: |
+                  # The Release workflow tested this commit on all four databases. Cargo's own
+                  # verify step builds without a database driver, which a Laravel for Rust
+                  # package can't do.
+                  cargo package --locked --no-verify
+                  echo "$RELEASED_SHA256  target/package/email-code-for-laravel-$VERSION.crate" | sha256sum --check
+
+            - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+              id: auth
+
+            - name: Publish
+              run: cargo publish --locked --no-verify
+              env:
+                  CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}

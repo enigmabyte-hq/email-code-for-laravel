@@ -13,7 +13,7 @@
 # run this workflow on main, approve it, then publish the draft. If a run fails after the draft
 # was created, delete the draft before running it again.
 #
-# It does not publish to crates.io. That is a separate decision and a separate, reviewed step.
+# It does not publish to crates.io. That is publish.yml, a separate step started by hand afterwards.
 #
 # Setup once: Settings > Environments > New environment "release" with yourself as a required
 # reviewer, so every release waits for your approval before this job gets a writable token.
