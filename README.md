@@ -189,6 +189,8 @@ Please report vulnerabilities privately. See [SECURITY.md](SECURITY.md).
 
 ## Credits
 
+Maintained by [Enigma Byte LLC](https://enigmabyte.dev).
+
 The design follows [pushery/email-magic-link-for-laravel](https://github.com/pushery/email-magic-link-for-laravel), a PHP package (MIT, © 2026 Pushery). No code is shared; see [NOTICE](NOTICE).
 
 ## License
