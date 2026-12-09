@@ -39,8 +39,36 @@ const LINK_TOKEN_LENGTH: usize = 43;
 /// }
 /// ```
 ///
+/// The same job compiles once the code is gone, so the code is what the compiler refuses:
+///
+/// ```
+/// use laravel::queue::{Queueable, job};
+///
+/// #[derive(Queueable)]
+/// pub struct SendSignInCode {
+///     pub email: String,
+/// }
+///
+/// #[job]
+/// impl SendSignInCode {
+///     async fn handle(self) -> laravel::Result<()> {
+///         Ok(())
+///     }
+/// }
+/// ```
+///
 /// Queue the email itself instead (`mail::to(..).queue(..)`). Laravel renders it first and keeps
-/// the rendered email encrypted until a worker sends it.
+/// the rendered email encrypted until a worker sends it. A mailable may hold a code:
+///
+/// ```
+/// use email_code_for_laravel::Code;
+/// use laravel::mail::Mailable;
+///
+/// #[derive(Mailable)]
+/// pub struct SignInCode {
+///     pub code: Code,
+/// }
+/// ```
 #[derive(Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
 pub struct Code(String);
 
@@ -48,7 +76,25 @@ pub struct Code(String);
 /// the value.
 ///
 /// Like [`Code`], it can be written out for an email's view but not read back in, so it can't be
-/// a field of a queued job.
+/// a field of a queued job:
+///
+/// ```compile_fail,E0599
+/// use email_code_for_laravel::LinkToken;
+/// use laravel::queue::{Queueable, job};
+///
+/// #[derive(Queueable)]
+/// pub struct SendSignInLink {
+///     pub email: String,
+///     pub link: LinkToken,
+/// }
+///
+/// #[job]
+/// impl SendSignInLink {
+///     async fn handle(self) -> laravel::Result<()> {
+///         Ok(())
+///     }
+/// }
+/// ```
 #[derive(Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
 pub struct LinkToken(String);
 
