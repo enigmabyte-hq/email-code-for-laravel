@@ -212,6 +212,13 @@ impl EmailCodes {
         // so a database that compares text loosely can't mix up two addresses.
         let recipient = self.hasher.recipient(email, purpose);
 
+        let wrong_codes = self.wrong_codes(&recipient);
+        if let Some((key, limit)) = &wrong_codes
+            && rate_limit::check(key, *limit).await?.is_err()
+        {
+            return Ok(Verdict::Rejected(Rejection::LockedOut));
+        }
+
         let rejection = db::transaction_with_attempts(self.config.transaction_attempts, async |_| {
             claim(col("recipient").eq(recipient.as_str())).await?;
             let newest: Option<Row> = db::table(TABLE)
@@ -267,6 +274,16 @@ impl EmailCodes {
             Ok(None)
         })
         .await?;
+
+        // Racing guesses can all pass the check above before any is counted here, so the count can
+        // go past the cap by up to one challenge's attempts.
+        if let Some((key, limit)) = &wrong_codes {
+            match rejection {
+                Some(Rejection::Wrong) => rate_limit::hit(key, *limit).await?,
+                None => rate_limit::clear(key).await?,
+                Some(_) => {}
+            }
+        }
 
         Ok(match rejection {
             Some(rejection) => Verdict::Rejected(rejection),
@@ -351,9 +368,26 @@ impl EmailCodes {
         db::table(TABLE).filter(col("expires_at").le(now)).delete().await
     }
 
-    /// Counts one email against the address's limits, through the framework's rate limiter.
+    /// The rate limiter key and limit for an address's wrong codes, when that cap is on.
+    fn wrong_codes(&self, recipient: &str) -> Option<(String, Limit)> {
+        (self.config.wrong_codes_per_day > 0).then(|| {
+            (
+                format!("email-code:wrong:{recipient}"),
+                Limit::per_day(self.config.wrong_codes_per_day),
+            )
+        })
+    }
+
+    /// Counts one email against the address's limits, through the framework's rate limiter. An
+    /// address that has used up its wrong codes for now is sent nothing, since no code would work.
     async fn take_a_send(&self, email: &Email, purpose: &Purpose) -> laravel::Result<Result<(), TooManyAttempts>> {
         let recipient = self.hasher.recipient(email, purpose);
+        if let Some((key, limit)) = self.wrong_codes(&recipient)
+            && let Err(throttled) = rate_limit::check(&key, limit).await?
+        {
+            return Ok(Err(throttled));
+        }
+
         let hourly = (self.config.sends_per_hour > 0).then(|| {
             (
                 format!("email-code:hourly:{recipient}"),

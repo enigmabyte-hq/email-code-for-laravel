@@ -195,10 +195,11 @@ pub fn steps() -> impl Strategy<Value = Vec<Step>> {
 }
 
 /// Settings to play under. The send limits are off: they belong to the framework's rate limiter,
-/// and `tests/package.rs` checks that they are applied.
+/// and `tests/package.rs` checks that they are applied. The daily wrong-code cap is on and low, so
+/// the steps run into it, and the model restates how the rate limiter spends and returns it.
 pub fn settings() -> impl Strategy<Value = EmailCodeConfig> {
-    (2_u32..=4, 60_u32..=600, any::<bool>(), any::<bool>()).prop_map(|(max_attempts, ttl, links, each_secret_once)| {
-        EmailCodeConfig {
+    (2_u32..=4, 60_u32..=600, any::<bool>(), any::<bool>(), 2_u32..=12).prop_map(
+        |(max_attempts, ttl, links, each_secret_once, wrong_codes_per_day)| EmailCodeConfig {
             code_length: 6,
             alphabet: email_code_for_laravel::DEFAULT_ALPHABET.to_owned(),
             ttl,
@@ -207,16 +208,18 @@ pub fn settings() -> impl Strategy<Value = EmailCodeConfig> {
             each_secret_once,
             send_cooldown: 0,
             sends_per_hour: 0,
+            wrong_codes_per_day,
             transaction_attempts: 5,
             prune: true,
-        }
-    })
+        },
+    )
 }
 
 /// What a step did, in terms the model and the service can be compared on.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Outcome {
     Sent,
+    Throttled,
     Accepted(Slot),
     Rejected(Rejection),
     Purged(u64),
@@ -254,9 +257,33 @@ struct Inbox {
 struct Model {
     settings: EmailCodeConfig,
     inboxes: BTreeMap<Slot, Inbox>,
+    /// For each address and purpose with wrong codes against it, the nanosecond at which its
+    /// daily allowance is whole again.
+    whole_again_at: BTreeMap<Slot, i128>,
 }
 
+const DAY_IN_NANOSECONDS: i128 = 86_400 * 1_000_000_000;
+
 impl Model {
+    /// How long one wrong code takes to come back: the day split evenly over the allowance.
+    fn one_wrong_code(&self) -> i128 {
+        (DAY_IN_NANOSECONDS / i128::from(self.settings.wrong_codes_per_day)).max(1)
+    }
+
+    /// Whether the address may have one more wrong code: counting it must not push the moment
+    /// its allowance is whole again more than a day ahead.
+    fn may_guess(&self, slot: Slot, now: i128) -> bool {
+        let whole_again_at = self.whole_again_at.get(&slot).copied().unwrap_or(0).max(now);
+
+        whole_again_at + self.one_wrong_code() <= now + DAY_IN_NANOSECONDS
+    }
+
+    fn count_wrong_code(&mut self, slot: Slot, now: i128) {
+        let one = self.one_wrong_code();
+        let whole_again_at = self.whole_again_at.entry(slot).or_insert(0);
+        *whole_again_at = (*whole_again_at).max(now) + one;
+    }
+
     fn sent(&mut self, slot: Slot, now: i64, code: String, link: Option<String>, max_attempts: u32) {
         let expires_at = now + i64::from(self.settings.ttl);
         let inbox = self.inboxes.entry(slot).or_default();
@@ -277,7 +304,26 @@ impl Model {
         });
     }
 
-    fn type_code(&mut self, slot: Slot, now: i64, typed: &str) -> Outcome {
+    /// Types a code. An address out of wrong codes is refused before anything is looked at; a
+    /// wrong code counts against it, and a right one gives it its whole allowance back.
+    fn type_code(&mut self, slot: Slot, now: i64, now_exactly: i128, typed: &str) -> Outcome {
+        if !self.may_guess(slot, now_exactly) {
+            return Outcome::Rejected(Rejection::LockedOut);
+        }
+
+        let outcome = self.check_code(slot, now, typed);
+        match outcome {
+            Outcome::Rejected(Rejection::Wrong) => self.count_wrong_code(slot, now_exactly),
+            Outcome::Accepted(_) => {
+                self.whole_again_at.remove(&slot);
+            }
+            _ => {}
+        }
+
+        outcome
+    }
+
+    fn check_code(&mut self, slot: Slot, now: i64, typed: &str) -> Outcome {
         let once = !self.settings.each_secret_once;
         let Some(newest) = self.inboxes.get_mut(&slot).and_then(|inbox| inbox.newest.as_mut()) else {
             return Outcome::Rejected(Rejection::NoChallenge);
@@ -413,6 +459,7 @@ pub async fn play(app: &Application, codes: &EmailCodes, steps: &[Step]) -> Resu
     let mut model = Model {
         settings: settings.clone(),
         inboxes: BTreeMap::new(),
+        whole_again_at: BTreeMap::new(),
     };
     let failed = |error: laravel::Error| format!("the service failed: {error:?}");
     let start = seconds_now();
@@ -426,11 +473,12 @@ pub async fn play(app: &Application, codes: &EmailCodes, steps: &[Step]) -> Resu
 
     for (index, step) in steps.iter().enumerate() {
         let now = seconds_now();
+        let now_exactly = laravel::now().timestamp().as_nanosecond();
         let typed_code_into = async |by: &EmailCodes, model: &mut Model, slot: Slot, typed: String| {
             let (email, purpose) = address(slot);
             let actual = verdict(by.verify_code(&email, &purpose, &typed).await.map_err(failed)?);
 
-            Ok::<_, String>((model.type_code(slot, now, &typed), actual))
+            Ok::<_, String>((model.type_code(slot, now, now_exactly, &typed), actual))
         };
         let typed_code =
             async |model: &mut Model, slot: Slot, typed: String| typed_code_into(codes, model, slot, typed).await;
@@ -458,25 +506,32 @@ pub async fn play(app: &Application, codes: &EmailCodes, steps: &[Step]) -> Resu
                     &elsewhere
                 };
                 let (email, purpose) = address(*slot);
-                let Issue::Sent(challenge) = by.issue(&email, &purpose).await.map_err(failed)? else {
-                    return Err(format!("step {index}: throttled although the send limits are off"));
+                let issued = by.issue(&email, &purpose).await.map_err(failed)?;
+                // With the send limits off, only an address out of wrong codes is sent nothing.
+                let expected = if model.may_guess(*slot, now_exactly) {
+                    Outcome::Sent
+                } else {
+                    Outcome::Throttled
                 };
-                if challenge.link.is_some() != settings.links {
-                    return Err(format!("step {index}: a link was issued against the settings"));
-                }
-                if challenge.expires_at.as_second() != now + i64::from(settings.ttl) {
-                    return Err(format!("step {index}: the challenge expires at the wrong time"));
-                }
-                let link = challenge.link.as_ref().map(|link| link.expose().to_owned());
-                model.sent(
-                    *slot,
-                    now,
-                    challenge.code.expose().to_owned(),
-                    link,
-                    by.config().max_attempts,
-                );
+                match issued {
+                    Issue::Throttled(_) => (expected, Outcome::Throttled),
+                    Issue::Sent(challenge) => {
+                        if challenge.link.is_some() != settings.links {
+                            return Err(format!("step {index}: a link was issued against the settings"));
+                        }
+                        if challenge.expires_at.as_second() != now + i64::from(settings.ttl) {
+                            return Err(format!("step {index}: the challenge expires at the wrong time"));
+                        }
+                        // Only a challenge that was really sent goes into the model.
+                        if expected == Outcome::Sent {
+                            let link = challenge.link.as_ref().map(|link| link.expose().to_owned());
+                            let code = challenge.code.expose().to_owned();
+                            model.sent(*slot, now, code, link, by.config().max_attempts);
+                        }
 
-                (Outcome::Sent, Outcome::Sent)
+                        (expected, Outcome::Sent)
+                    }
+                }
             }
             Step::RightCode(slot) => {
                 let typed = model

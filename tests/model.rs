@@ -52,6 +52,7 @@ async fn the_service_agrees_with_the_model() {
             let (settings, steps) = inputs.new_tree(&mut runner).unwrap().current();
             let codes = service.with_config(settings.clone()).unwrap();
             db::table("email_code_challenges").delete().await.unwrap();
+            laravel::cache::flush().await.unwrap();
 
             if let Err(disagreement) = common::play(&app, &codes, &steps).await {
                 panic!("case {case}: {disagreement}\nsettings: {settings:#?}\nsteps: {steps:#?}");
@@ -106,6 +107,7 @@ async fn look_alike_addresses_never_share_a_challenge() {
             let (first, second) = (Email::parse(&first).unwrap(), Email::parse(&second).unwrap());
             assert_ne!(first, second);
             db::table("email_code_challenges").delete().await.unwrap();
+            laravel::cache::flush().await.unwrap();
 
             let code = sent(&codes, &first, &sign_in).await.code;
             let code = code.expose();
