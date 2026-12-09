@@ -3,6 +3,7 @@
 use std::fmt;
 
 use hmac::{Hmac, KeyInit, Mac};
+use serde::{Serialize, Serializer};
 use sha2::Sha256;
 use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
@@ -15,11 +16,85 @@ const KEY_CONTEXT: &str = "email-code-for-laravel/v1/hash-key";
 const LINK_TOKEN_LENGTH: usize = 43;
 
 /// A one-time code as the person reads and types it. Its `Debug` output hides the value.
+///
+/// A code can be written out but never read back in: it implements `Serialize` so that it can be
+/// a field of a mailable and shown by the email's view, and leaves out `Deserialize` on purpose.
+/// A queued job has to be read back by the worker, so a job that holds a code doesn't compile:
+///
+/// ```compile_fail,E0599
+/// use email_code_for_laravel::Code;
+/// use laravel::queue::{Queueable, job};
+///
+/// #[derive(Queueable)]
+/// pub struct SendSignInCode {
+///     pub email: String,
+///     pub code: Code,
+/// }
+///
+/// #[job]
+/// impl SendSignInCode {
+///     async fn handle(self) -> laravel::Result<()> {
+///         Ok(())
+///     }
+/// }
+/// ```
+///
+/// The same job compiles once the code is gone, so the code is what the compiler refuses:
+///
+/// ```
+/// use laravel::queue::{Queueable, job};
+///
+/// #[derive(Queueable)]
+/// pub struct SendSignInCode {
+///     pub email: String,
+/// }
+///
+/// #[job]
+/// impl SendSignInCode {
+///     async fn handle(self) -> laravel::Result<()> {
+///         Ok(())
+///     }
+/// }
+/// ```
+///
+/// Queue the email itself instead (`mail::to(..).queue(..)`). Laravel renders it first and keeps
+/// the rendered email encrypted until a worker sends it. A mailable may hold a code:
+///
+/// ```
+/// use email_code_for_laravel::Code;
+/// use laravel::mail::Mailable;
+///
+/// #[derive(Mailable)]
+/// pub struct SignInCode {
+///     pub code: Code,
+/// }
+/// ```
 #[derive(Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
 pub struct Code(String);
 
 /// A magic-link token: 43 random letters and digits, just over 256 bits. Its `Debug` output hides
 /// the value.
+///
+/// Like [`Code`], it can be written out for an email's view but not read back in, so it can't be
+/// a field of a queued job:
+///
+/// ```compile_fail,E0599
+/// use email_code_for_laravel::LinkToken;
+/// use laravel::queue::{Queueable, job};
+///
+/// #[derive(Queueable)]
+/// pub struct SendSignInLink {
+///     pub email: String,
+///     pub link: LinkToken,
+/// }
+///
+/// #[job]
+/// impl SendSignInLink {
+///     async fn handle(self) -> laravel::Result<()> {
+///         Ok(())
+///     }
+/// }
+/// ```
 #[derive(Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
 pub struct LinkToken(String);
 
@@ -30,6 +105,12 @@ macro_rules! secret_text {
             #[must_use]
             pub fn expose(&self) -> &str {
                 &self.0
+            }
+        }
+
+        impl Serialize for $name {
+            fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                serializer.serialize_str(&self.0)
             }
         }
 
@@ -192,7 +273,26 @@ mod tests {
         Hasher::new(KEY.as_bytes())
     }
 
+    /// Compiles only while a code and a link can be fields of a mailable, as the README shows.
+    #[derive(laravel::mail::Mailable)]
+    #[allow(dead_code)]
+    struct SignInCode {
+        code: Code,
+        link: Option<LinkToken>,
+    }
+
     proptest! {
+        /// A view is given exactly the text `expose` returns, whatever the settings.
+        #[test]
+        fn a_code_and_a_link_are_written_out_as_their_text(length in 6_usize..=32) {
+            let config = EmailCodeConfig { code_length: length, ..EmailCodeConfig::default() };
+            let code = Code::generate(&config);
+            let link = LinkToken::generate();
+
+            prop_assert_eq!(serde_json::to_value(&code).unwrap(), serde_json::Value::from(code.expose()));
+            prop_assert_eq!(serde_json::to_value(&link).unwrap(), serde_json::Value::from(link.expose()));
+        }
+
         #[test]
         fn generated_codes_follow_the_settings(length in 6_usize..=32) {
             let config = EmailCodeConfig { code_length: length, ..EmailCodeConfig::default() };

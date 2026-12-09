@@ -19,6 +19,8 @@ cargo-args = ["--features", "laravel-rust/database-sqlite"]
 laravel-rust = { version = "0.3", default-features = false, features = ["database"] }
 # Laravel for Rust has no public keyed hash, so HMAC comes from the crates it uses itself.
 hmac = "0.13"
+# Already part of Laravel for Rust. Named here so that a code can be a field of a mailable.
+serde = { version = "1", default-features = false }
 sha2 = "0.11"
 subtle = "2.6"
 thiserror = "2"
@@ -28,6 +30,8 @@ zeroize = { version = "1.8", features = ["derive"] }
 # A package has no database driver of its own. The tests bring every driver, and choose by DATABASE_URL.
 laravel-rust = { version = "0.3", default-features = false, features = ["database-sqlite", "database-postgres", "database-mysql"] }
 proptest = "1"
+# Already part of Laravel for Rust. The tests read back what a code is written out as.
+serde_json = "1"
 
 [lints.rust]
 unsafe_code = "forbid"
