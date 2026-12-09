@@ -11,7 +11,7 @@ Passwordless sign-in for [Laravel for Rust](https://laravel.com/rust): the perso
 ```rust
 let challenge = match codes.issue(&email, &Purpose::sign_in()).await? {
     Issue::Sent(challenge) => challenge,
-    Issue::Throttled { retry_after, .. } => return wait(retry_after),
+    Issue::Throttled(throttled) => return wait(throttled.retry_after()),
 };
 mail::to(email.as_str()).send(SignInCode::new(&challenge)).await?;
 
