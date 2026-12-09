@@ -49,7 +49,7 @@ What it does not do: rate-limit by IP address, send email, know whether an accou
 
 ### Locking someone out
 
-Someone who knows a person's address can stop them signing in. Five requests an hour use up that address's send limit, so the person's own requests are refused, and five wrong guesses at each code that does go out burn it before the person can use it. Repeated every hour, this keeps the person out for as long as it goes on. Nobody gets in this way, but nobody else can either.
+Someone who knows a person's address can stop them signing in. Five requests an hour use up that address's send limit, so the person's own requests are refused, and five wrong guesses at each code that does go out burn it before the person can use it. Repeated every hour, this keeps the person out for as long as it goes on.
 
 The crate doesn't prevent this yet. Rate-limiting both endpoints by IP address (see [What you still need to do](#what-you-still-need-to-do)) makes it slower and costlier. Watch for many `Rejection::LockedOut` or `Issue::Throttled` results for one address, and give people another way in, such as support, if it happens.
 
