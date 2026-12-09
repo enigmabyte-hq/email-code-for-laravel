@@ -80,7 +80,7 @@ pub async fn store(codes: Inject<EmailCodes>, form: Valid<RequestCode>) -> larav
 
     if let Issue::Sent(challenge) = codes.issue(&email, &Purpose::sign_in()).await? {
         mail::to(email.as_str())
-            .send(SignInCode { code: challenge.code.expose().to_owned() })
+            .send(SignInCode { code: challenge.code })
             .await?;
     }
 
@@ -88,7 +88,22 @@ pub async fn store(codes: Inject<EmailCodes>, form: Valid<RequestCode>) -> larav
 }
 ```
 
-`challenge.code` exists in the clear only here. Send the email directly instead of queueing it, or the code sits in your queue table until a worker picks it up.
+The mailable holds the code as the crate's own type, and its view shows it with `{{ code }}`:
+
+```rust
+use email_code_for_laravel::Code;
+use laravel::mail::Mailable;
+
+#[derive(Mailable)]
+#[mail(subject = "Your sign-in code")]
+pub struct SignInCode {
+    pub code: Code,
+}
+```
+
+`challenge.code` exists in the clear only here. A `Code` (and a `LinkToken`) can be written into an email but not read back in, so a queued job of your own that holds one doesn't compile. That guards against a code ending up in your queue table by mistake. It can't stop you from copying the text out with `expose()` and storing that yourself.
+
+To send from a worker, queue the email itself with `mail::to(..).queue(..)`. Laravel renders the email first and keeps it encrypted with your application key until a worker sends it.
 
 Then check what the person typed. Spaces, hyphens and lowercase are fine:
 
