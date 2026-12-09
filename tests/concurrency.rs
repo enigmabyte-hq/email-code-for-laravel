@@ -6,7 +6,9 @@
 //!
 //! It is one test, because it works in the database itself and not in a per-test copy.
 
-use email_code_for_laravel::{Challenge, Email, EmailCodeServiceProvider, EmailCodes, Issue, Purpose, Verdict};
+use email_code_for_laravel::{
+    Challenge, Email, EmailCodeServiceProvider, EmailCodes, Issue, Purpose, SubmittedLink, Verdict,
+};
 use laravel::db;
 use laravel::testing::prelude::*;
 
@@ -103,8 +105,8 @@ async fn racing_requests_get_no_extra_guesses_and_one_redemption() {
             // The link, opened by many requests at once, signs in exactly one of them.
             let email = Email::parse(&format!("same-link-{round}@example.test")).unwrap();
             let challenge = sent(&codes, &email).await;
-            let link = challenge.link.as_ref().unwrap().expose();
-            let verdicts = all((0..RACERS).map(|_| codes.verify_link(link))).await;
+            let link = SubmittedLink::deliberate(challenge.link.as_ref().unwrap().expose());
+            let verdicts = all((0..RACERS).map(|_| codes.verify_link(&link))).await;
             let accepted = verdicts
                 .iter()
                 .filter(|verdict| verdict.as_ref().unwrap().is_accepted())

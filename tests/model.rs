@@ -5,7 +5,7 @@
 
 mod common;
 
-use email_code_for_laravel::{Challenge, Email, EmailCodes, Issue, Purpose, Rejection, Verdict};
+use email_code_for_laravel::{Challenge, Email, EmailCodes, Issue, Purpose, Rejection, SubmittedLink, Verdict};
 use laravel::db;
 use laravel::foundation::ApplicationBuilder;
 use proptest::prelude::*;
@@ -168,7 +168,10 @@ async fn links_return_the_exact_address_and_purpose_on_every_database() {
             assert_eq!(challenge.expires_at.as_second(), at + 900);
 
             let link = challenge.link.expect("links are on");
-            let verdict = codes.verify_link(link.expose()).await.unwrap();
+            let verdict = codes
+                .verify_link(&SubmittedLink::deliberate(link.expose()))
+                .await
+                .unwrap();
             assert_eq!(verdict, Verdict::Accepted { email, purpose });
         }
     })
