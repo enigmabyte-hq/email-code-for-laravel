@@ -1,5 +1,8 @@
 # email-code-for-laravel
 
+> [!WARNING]
+> **Early beta.** This crate is in early beta. It may have issues, and releases may make breaking changes.
+
 [![crates.io](https://img.shields.io/crates/v/email-code-for-laravel.svg)](https://crates.io/crates/email-code-for-laravel)
 [![docs.rs](https://img.shields.io/docsrs/email-code-for-laravel)](https://docs.rs/email-code-for-laravel)
 
