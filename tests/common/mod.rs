@@ -194,25 +194,36 @@ pub fn steps() -> impl Strategy<Value = Vec<Step>> {
     prop::collection::vec(step, 1..60)
 }
 
-/// Settings to play under. The send limits are off: they belong to the framework's rate limiter,
-/// and `tests/package.rs` checks that they are applied. The daily wrong-code cap is on and low, so
-/// the steps run into it, and the model restates how the rate limiter spends and returns it.
+/// Settings to play under. The send limits are out of reach: they belong to the framework's rate
+/// limiter, and `tests/package.rs` checks that they are applied. The daily wrong-code cap is
+/// usually on and low, so the steps run into it, and the model restates how the rate limiter
+/// spends and returns it. Sometimes it is off, with an hourly send limit no case reaches, since
+/// one of the two must be on.
 pub fn settings() -> impl Strategy<Value = EmailCodeConfig> {
-    (2_u32..=4, 60_u32..=600, any::<bool>(), any::<bool>(), 2_u32..=12).prop_map(
-        |(max_attempts, ttl, links, each_secret_once, wrong_codes_per_day)| EmailCodeConfig {
-            code_length: 6,
-            alphabet: email_code_for_laravel::DEFAULT_ALPHABET.to_owned(),
-            ttl,
-            max_attempts,
-            links,
-            each_secret_once,
-            send_cooldown: 0,
-            sends_per_hour: 0,
-            wrong_codes_per_day,
-            transaction_attempts: 5,
-            prune: true,
-        },
+    let wrong_codes_per_day = prop_oneof![1 => Just(0_u32), 4 => 2_u32..=12];
+
+    (
+        2_u32..=4,
+        60_u32..=600,
+        any::<bool>(),
+        any::<bool>(),
+        wrong_codes_per_day,
     )
+        .prop_map(
+            |(max_attempts, ttl, links, each_secret_once, wrong_codes_per_day)| EmailCodeConfig {
+                code_length: 6,
+                alphabet: email_code_for_laravel::DEFAULT_ALPHABET.to_owned(),
+                ttl,
+                max_attempts,
+                links,
+                each_secret_once,
+                send_cooldown: 0,
+                sends_per_hour: if wrong_codes_per_day == 0 { 1_000 } else { 0 },
+                wrong_codes_per_day,
+                transaction_attempts: 5,
+                prune: true,
+            },
+        )
 }
 
 /// What a step did, in terms the model and the service can be compared on.
@@ -273,12 +284,18 @@ impl Model {
     /// Whether the address may have one more wrong code: counting it must not push the moment
     /// its allowance is whole again more than a day ahead.
     fn may_guess(&self, slot: Slot, now: i128) -> bool {
+        if self.settings.wrong_codes_per_day == 0 {
+            return true;
+        }
         let whole_again_at = self.whole_again_at.get(&slot).copied().unwrap_or(0).max(now);
 
         whole_again_at + self.one_wrong_code() <= now + DAY_IN_NANOSECONDS
     }
 
     fn count_wrong_code(&mut self, slot: Slot, now: i128) {
+        if self.settings.wrong_codes_per_day == 0 {
+            return;
+        }
         let one = self.one_wrong_code();
         let whole_again_at = self.whole_again_at.entry(slot).or_insert(0);
         *whole_again_at = (*whole_again_at).max(now) + one;
@@ -507,7 +524,7 @@ pub async fn play(app: &Application, codes: &EmailCodes, steps: &[Step]) -> Resu
                 };
                 let (email, purpose) = address(*slot);
                 let issued = by.issue(&email, &purpose).await.map_err(failed)?;
-                // With the send limits off, only an address out of wrong codes is sent nothing.
+                // With the send limits out of reach, only an address out of wrong codes is sent nothing.
                 let expected = if model.may_guess(*slot, now_exactly) {
                     Outcome::Sent
                 } else {

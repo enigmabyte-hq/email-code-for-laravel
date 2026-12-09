@@ -36,10 +36,8 @@ impl Email {
             return Err(InvalidEmail);
         }
 
+        // Strict IDNA also refuses empty labels, so an empty domain or one ending in a dot.
         let domain = idna::domain_to_ascii_strict(domain).map_err(|_| InvalidEmail)?;
-        if domain.is_empty() || domain.ends_with('.') {
-            return Err(InvalidEmail);
-        }
 
         let email = format!("{}@{domain}", local.to_ascii_lowercase());
         if email.len() > 254 {
@@ -134,6 +132,8 @@ mod tests {
             "ada.@example.test",
             "a..da@example.test",
             "ada@example.test.",
+            "ada@.",
+            "ada@example..test",
             "ada@exa_mple.test",
             "ada@-example.test",
         ] {
