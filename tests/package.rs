@@ -6,7 +6,7 @@
 mod common;
 
 use common::{configure, create};
-use email_code_for_laravel::{Email, EmailCodeConfig, EmailCodes, Issue, Purpose, Rejection, Verdict};
+use email_code_for_laravel::{Email, EmailCodeConfig, EmailCodes, Issue, Purpose, Rejection, SubmittedLink, Verdict};
 use laravel::db;
 use laravel::testing::prelude::*;
 
@@ -208,7 +208,7 @@ async fn a_link_signs_in_once_and_closes_the_code() -> laravel::Result<()> {
         let challenge = send(&codes, &ada()).await;
         let link = challenge.link.expect("links are on");
 
-        let verdict = codes.verify_link(link.expose()).await?;
+        let verdict = codes.verify_link(&SubmittedLink::deliberate(link.expose())).await?;
         assert_eq!(
             verdict,
             Verdict::Accepted {
@@ -217,7 +217,10 @@ async fn a_link_signs_in_once_and_closes_the_code() -> laravel::Result<()> {
             }
         );
 
-        assert_eq!(codes.verify_link(link.expose()).await?, rejected(Rejection::Wrong));
+        assert_eq!(
+            codes.verify_link(&SubmittedLink::deliberate(link.expose())).await?,
+            rejected(Rejection::Wrong)
+        );
         assert_eq!(
             codes
                 .verify_code(&ada(), &Purpose::sign_in(), challenge.code.expose())
@@ -241,14 +244,24 @@ async fn the_code_and_link_can_each_work_once() -> laravel::Result<()> {
         let challenge = send(&codes, &ada()).await;
         let link = challenge.link.expect("links are on");
 
-        assert!(codes.verify_link(link.expose()).await?.is_accepted());
+        assert!(
+            codes
+                .verify_link(&SubmittedLink::deliberate(link.expose()))
+                .await?
+                .is_accepted()
+        );
         assert!(
             codes
                 .verify_code(&ada(), &Purpose::sign_in(), challenge.code.expose())
                 .await?
                 .is_accepted()
         );
-        assert!(!codes.verify_link(link.expose()).await?.is_accepted());
+        assert!(
+            !codes
+                .verify_link(&SubmittedLink::deliberate(link.expose()))
+                .await?
+                .is_accepted()
+        );
 
         Ok(())
     })
@@ -278,7 +291,10 @@ async fn a_new_email_closes_a_link_whose_code_was_already_used() -> laravel::Res
         );
         send(&codes, &ada()).await;
 
-        assert_eq!(codes.verify_link(link.expose()).await?, rejected(Rejection::Wrong));
+        assert_eq!(
+            codes.verify_link(&SubmittedLink::deliberate(link.expose())).await?,
+            rejected(Rejection::Wrong)
+        );
 
         Ok(())
     })

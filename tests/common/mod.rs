@@ -8,10 +8,14 @@
 #![allow(dead_code)]
 
 use std::collections::BTreeMap;
+use std::sync::Mutex;
 
 use email_code_for_laravel::{
-    Email, EmailCodeConfig, EmailCodeServiceProvider, EmailCodes, Issue, Purpose, Rejection, Verdict,
+    Email, EmailCodeConfig, EmailCodeServiceProvider, EmailCodes, Issue, LinkRoutes, Purpose, Rejection, SubmittedLink,
+    Verdict,
 };
+use laravel::axum::http::Method;
+use laravel::container::Inject;
 use laravel::foundation::ApplicationBuilder;
 use laravel::testing::prelude::*;
 use proptest::prelude::*;
@@ -42,8 +46,46 @@ pub fn configure() -> ApplicationBuilder {
         .with_providers(|providers| {
             providers.add(EmailCodeServiceProvider);
         })
+        .with_services(|app| {
+            app.singleton(async |_| Ok(Playing::default()));
+        })
+        .with_routing(|routing, _| {
+            routing.web(|route| {
+                // As an application would: the emailed link opens a page that redeems nothing,
+                // and the page's button posts to the same address.
+                route.get(LINK_ROUTE, async || CONFIRM_PAGE);
+                route.post_link(LINK_ROUTE, redeem_link);
+            });
+        })
         .refresh_database()
 }
+
+const LINK_ROUTE: &str = "/model/link/{token}";
+const CONFIRM_PAGE: &str = "confirm";
+
+/// The service under the settings the model is playing, for the link route to redeem with.
+#[derive(Default)]
+pub struct Playing(Mutex<Option<EmailCodes>>);
+
+/// Redeems a link as an application's handler would, and answers with the verdict as text.
+async fn redeem_link(link: SubmittedLink, playing: Inject<Playing>) -> laravel::Result<String> {
+    let codes = playing.0.lock().unwrap().clone().expect("a model is playing");
+
+    Ok(match codes.verify_link(&link).await? {
+        Verdict::Accepted { email, purpose } => format!("accepted {} {}", email.as_str(), purpose.as_str()),
+        Verdict::Rejected(reason) => format!("rejected {reason:?}"),
+    })
+}
+
+/// The methods a link's URL might be asked for with, other than the one that may redeem it.
+const OTHER_METHODS: [Method; 6] = [
+    Method::GET,
+    Method::HEAD,
+    Method::PUT,
+    Method::PATCH,
+    Method::DELETE,
+    Method::OPTIONS,
+];
 
 pub fn create() -> Application {
     configure().create()
@@ -81,6 +123,9 @@ pub enum Step {
     OlderLink(Slot),
     /// Open a link that was never issued.
     UnknownLink,
+    /// Ask for the newest email's link with a method other than `POST`, as a mail scanner, a
+    /// link preview or a mistaken client would. The second number picks the method.
+    LinkByOtherMethod(Slot, usize),
     Wait(i64),
     Purge,
 }
@@ -100,6 +145,7 @@ pub fn steps() -> impl Strategy<Value = Vec<Step>> {
         2 => slot().prop_map(Step::RightLink),
         1 => slot().prop_map(Step::OlderLink),
         1 => Just(Step::UnknownLink),
+        3 => (slot(), 0..OTHER_METHODS.len()).prop_map(|(slot, method)| Step::LinkByOtherMethod(slot, method)),
         4 => (1_i64..=400).prop_map(Step::Wait),
         1 => Just(Step::Purge),
     ];
@@ -134,6 +180,9 @@ enum Outcome {
     Rejected(Rejection),
     Purged(u64),
     Waited,
+    /// The request never reached the code that redeems links: it was turned away, or it got
+    /// the page with the button.
+    Refused,
 }
 
 /// The newest challenge for a slot, as the model understands it.
@@ -270,6 +319,21 @@ fn near_miss(code: Option<&str>, settings: &EmailCodeConfig) -> String {
     String::from_utf8(typed).unwrap()
 }
 
+/// What the link route answered, read back into an outcome.
+fn answered(status: u16, body: &str) -> Result<Outcome, String> {
+    let words: Vec<&str> = body.split(' ').collect();
+
+    match (status, words.as_slice()) {
+        (405, _) | (200, [CONFIRM_PAGE | ""]) => Ok(Outcome::Refused),
+        (200, ["accepted", email, purpose]) => Ok(Outcome::Accepted((
+            EMAILS.iter().position(|known| known == email).unwrap(),
+            PURPOSES.iter().position(|known| known == purpose).unwrap(),
+        ))),
+        (200, ["rejected", "Wrong"]) => Ok(Outcome::Rejected(Rejection::Wrong)),
+        _ => Err(format!("the link route answered {status}: {body}")),
+    }
+}
+
 fn verdict(verdict: Verdict) -> Outcome {
     match verdict {
         Verdict::Accepted { email, purpose } => Outcome::Accepted((
@@ -291,6 +355,7 @@ pub async fn play(app: &Application, codes: &EmailCodes, steps: &[Step]) -> Resu
     };
     let failed = |error: laravel::Error| format!("the service failed: {error:?}");
     let start = seconds_now();
+    *app.resolve::<Playing>().await.0.lock().unwrap() = Some(codes.clone());
 
     for (index, step) in steps.iter().enumerate() {
         let now = seconds_now();
@@ -300,8 +365,13 @@ pub async fn play(app: &Application, codes: &EmailCodes, steps: &[Step]) -> Resu
 
             Ok::<_, String>((model.type_code(slot, now, &typed), actual))
         };
+        let requested = async |method: Method, token: &str| {
+            let response = app.request(method, LINK_ROUTE.replace("{token}", token)).await;
+
+            answered(response.status().as_u16(), &response.text())
+        };
         let opened_link = async |model: &mut Model, token: String| {
-            let actual = verdict(codes.verify_link(&token).await.map_err(failed)?);
+            let actual = requested(Method::POST, &token).await?;
 
             Ok::<_, String>((model.open_link(now, &token), actual))
         };
@@ -360,6 +430,16 @@ pub async fn play(app: &Application, codes: &EmailCodes, steps: &[Step]) -> Resu
                 opened_link(&mut model, link.unwrap_or("e".repeat(43))).await?
             }
             Step::UnknownLink => opened_link(&mut model, "0".repeat(43)).await?,
+            Step::LinkByOtherMethod(slot, method) => {
+                let link = model
+                    .inboxes
+                    .get(slot)
+                    .and_then(|inbox| inbox.newest.as_ref()?.link.clone());
+                let actual = requested(OTHER_METHODS[*method].clone(), &link.unwrap_or("d".repeat(43))).await?;
+
+                // The model is left alone: a refused request must not use up the link or the code.
+                (Outcome::Refused, actual)
+            }
             Step::Wait(seconds) => {
                 app.travel(seconds.seconds());
                 (Outcome::Waited, Outcome::Waited)

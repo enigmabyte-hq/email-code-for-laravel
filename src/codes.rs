@@ -9,6 +9,7 @@ use laravel::time::Timestamp;
 
 use crate::config::{EmailCodeConfig, InsecureConfig};
 use crate::identity::{Email, Purpose};
+use crate::link::SubmittedLink;
 use crate::secret::{Code, Hasher, LinkToken};
 
 const TABLE: &str = "email_code_challenges";
@@ -266,10 +267,12 @@ impl EmailCodes {
 
     /// Redeems a magic-link token. The verdict names the address and purpose the link was sent for.
     ///
-    /// Call this from a `POST` the person makes on purpose, never from the `GET` the email links
-    /// to: mail scanners and browsers follow links on their own and would spend it.
-    pub async fn verify_link(&self, input: &str) -> laravel::Result<Verdict> {
-        let Some(token) = LinkToken::from_input(input) else {
+    /// It takes a [`SubmittedLink`], which a handler is only given on a route registered with
+    /// [`LinkRoutes::post_link`](crate::LinkRoutes::post_link). The `GET` the email links to must
+    /// not redeem anything: mail scanners and browsers follow links on their own and would spend
+    /// it.
+    pub async fn verify_link(&self, link: &SubmittedLink) -> laravel::Result<Verdict> {
+        let Some(token) = LinkToken::from_input(link.token()) else {
             return Ok(Verdict::Rejected(Rejection::Wrong));
         };
         let link_hash = self.hasher.link(&token);
