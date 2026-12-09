@@ -10,7 +10,7 @@
 use std::collections::BTreeMap;
 
 use email_code_for_laravel::{
-    Email, EmailCodeConfig, EmailCodeServiceProvider, EmailCodes, Issue, Purpose, Rejection, Verdict,
+    Email, EmailCodeConfig, EmailCodeServiceProvider, EmailCodes, Issue, Purpose, Rejection, SubmittedLink, Verdict,
 };
 use laravel::foundation::ApplicationBuilder;
 use laravel::testing::prelude::*;
@@ -301,7 +301,12 @@ pub async fn play(app: &Application, codes: &EmailCodes, steps: &[Step]) -> Resu
             Ok::<_, String>((model.type_code(slot, now, &typed), actual))
         };
         let opened_link = async |model: &mut Model, token: String| {
-            let actual = verdict(codes.verify_link(&token).await.map_err(failed)?);
+            let actual = verdict(
+                codes
+                    .verify_link(&SubmittedLink::deliberate(&token))
+                    .await
+                    .map_err(failed)?,
+            );
 
             Ok::<_, String>((model.open_link(now, &token), actual))
         };

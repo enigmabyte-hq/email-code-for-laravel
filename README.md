@@ -40,7 +40,7 @@ This is what the crate is designed to do. It is not a guarantee: the crate has n
 - **Keep look-alike addresses apart.** Rows are found by a keyed hash of the address and purpose, not by comparing the address as text, so that a database that ignores case or accents (MySQL and MariaDB by default) doesn't treat `josé@` and `jose@` as the same recipient.
 - **One answer for every failure.** `Verdict::Rejected` carries the reason for your logs; `Rejection::MESSAGE` is one message to show the person whatever the reason was. The crate does not try to make the timing of different failures identical.
 - **Careful handling of secrets.** Hashes are compared in constant time, codes and tokens come from operating-system randomness through Laravel's `str::random` with every character equally likely, secrets are redacted from `Debug` output and zeroed when dropped on a best-effort basis, and `unsafe` code is forbidden crate-wide.
-- **Magic links.** A link token is 43 random characters (about 256 bits) and is redeemed only when you call `verify_link`, which you should do from a `POST`. See [Magic links](#magic-links).
+- **Magic links.** A link token is 43 random characters (about 256 bits) and is redeemed only when you call `verify_link`. That takes a `SubmittedLink`, which a handler receives only in a `POST`. See [Magic links](#magic-links).
 
 What it does not do: rate-limit by IP address, send email, know whether an account exists, or protect a code once it is in someone's inbox. Anyone who can read the person's email can sign in as them. See [What you still need to do](#what-you-still-need-to-do).
 
@@ -121,7 +121,21 @@ let url = format!("{}/login/link/{}", config.app.url, link.expose());
 
 Two rules matter for links:
 
-1. **The `GET` must do nothing.** Mail scanners and browsers open links on their own. Make the linked page show a "Sign in" button that submits a form, and call `codes.verify_link(&token)` only in the `POST` that the button sends, behind CSRF protection. The verdict tells you the address and purpose.
+1. **The `GET` must do nothing.** Mail scanners and browsers open links on their own. Make the linked page show a "Sign in" button that submits a form to the same URL, and redeem the link in that `POST`, behind CSRF protection:
+
+   ```rust
+   use email_code_for_laravel::{EmailCodes, Rejection, SubmittedLink, Verdict};
+
+   // route.post("/login/link/{token}", store);
+   pub async fn store(codes: Inject<EmailCodes>, link: SubmittedLink) -> laravel::Result<Redirect> {
+       match codes.verify_link(&link).await? {
+           Verdict::Accepted { email, .. } => Ok(Redirect::to("/dashboard")),
+           Verdict::Rejected(_) => Err(laravel::abort_with(422, Rejection::MESSAGE)),
+       }
+   }
+   ```
+
+   `SubmittedLink` reads the route's `{token}` parameter, and only from a `POST`. On a route registered with `get` by mistake, every request gets a `405` and the handler never runs, so the link isn't spent. If the token reaches you another way, such as a JSON body, `SubmittedLink::deliberate(&token)` builds one without that check, and keeping `GET` requests away from it is then up to you.
 2. **Decide what the first use closes.** By default, using the link closes the code and the other way round. Mail apps often open the link in a different browser than the one waiting for the code; set `EMAIL_CODE_EACH_SECRET_ONCE=true` to let the code and the link each work once, so the waiting browser can still sign in.
 
 Because the token is in the URL, set `Referrer-Policy: no-referrer` (or `same-origin`) on the page, and keep the path out of your access logs if you can.
