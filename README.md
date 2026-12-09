@@ -39,13 +39,19 @@ This is what the crate is designed to do. It is not a guarantee: the crate has n
 - **Count attempts under a lock.** The newest challenge is locked while a guess is checked and counted (a row lock, or SQLite's write lock), with the aim that racing requests are handled one at a time and don't get extra guesses.
 - **Single use.** Redeeming happens under the same lock, so that of two requests with the same code, one should win. A new email closes the previous one.
 - **Bind to the address and purpose.** A code is meant to work only for the email it was sent to and the purpose it was issued for (sign-in, account deletion, and so on).
-- **Limit sends.** By default one address can be sent a new code 30 seconds after the last one, and about 5 an hour. This uses Laravel's rate limiter, so it lives in your cache store and is only as reliable as that store.
+- **Limit sends.** By default one address can be sent a new code 30 seconds after the last one, and about 5 an hour. This uses Laravel's rate limiter, so it lives in your cache store and is only as reliable as that store. The limits count requests for an address, whoever makes them, so they can also be used against that address: see [Locking someone out](#locking-someone-out).
 - **Addresses in one form.** `Email::parse` lowercases the address, writes an international domain in its ASCII `xn--` form (as the mailer does), and refuses local parts with anything but ASCII letters, digits and ``!#$%&'*+/=?^_`{|}~-``. Rows are found by a keyed hash of the address and purpose, not by comparing the address as text. If your users table is on MySQL or MariaDB, whose default collations ignore accents, give its email column a binary collation (`table.string("email").collation("utf8mb4_bin")`).
 - **One answer for every failure.** `Verdict::Rejected` carries the reason for your logs; `Rejection::MESSAGE` is one message to show the person whatever the reason was. The crate does not try to make the timing of different failures identical.
 - **Careful handling of secrets.** Hashes are compared in constant time, codes and tokens come from operating-system randomness through Laravel's `str::random` with every character equally likely, secrets are redacted from `Debug` output and zeroed when dropped on a best-effort basis, and `unsafe` code is forbidden crate-wide.
 - **Magic links.** A link token is 43 random characters (about 256 bits) and is redeemed only when you call `verify_link`. That takes a `SubmittedLink`, which a handler is only given on a `POST` route the crate registers, so redeeming from a `GET` doesn't compile. See [Magic links](#magic-links).
 
 What it does not do: rate-limit by IP address, send email, know whether an account exists, or protect a code once it is in someone's inbox. Anyone who can read the person's email can sign in as them. See [What you still need to do](#what-you-still-need-to-do).
+
+### Locking someone out
+
+Someone who knows a person's address can stop them signing in. Five requests an hour use up that address's send limit, so the person's own requests are refused, and five wrong guesses at each code that does go out burn it before the person can use it. Twenty-five wrong guesses use up the address's wrong codes for the day, after which its codes are refused and no new ones are sent. Repeated, this keeps the person out for as long as it goes on.
+
+The crate doesn't prevent this yet. Rate-limiting both endpoints by IP address (see [What you still need to do](#what-you-still-need-to-do)) makes it slower and costlier. Watch for many `Rejection::LockedOut` or `Issue::Throttled` results for one address, and give people another way in, such as support, if it happens.
 
 ## Installation
 
