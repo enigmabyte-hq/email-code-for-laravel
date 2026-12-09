@@ -17,6 +17,7 @@ use email_code_for_laravel::{
 use laravel::axum::http::Method;
 use laravel::container::Inject;
 use laravel::foundation::ApplicationBuilder;
+use laravel::routing::Params;
 use laravel::testing::prelude::*;
 use proptest::prelude::*;
 
@@ -51,27 +52,48 @@ pub fn configure() -> ApplicationBuilder {
         })
         .with_routing(|routing, _| {
             routing.web(|route| {
-                // As an application would: the emailed link opens a page that redeems nothing,
-                // and the page's button posts to the same address.
-                route.get(LINK_ROUTE, async || CONFIRM_PAGE);
+                // As an application would: the emailed link opens a page that redeems nothing and
+                // names the address, and the page's button posts to the same address.
+                route.get(LINK_ROUTE, show_link);
                 route.post_link(LINK_ROUTE, redeem_link);
             });
         })
         .refresh_database()
 }
 
-const LINK_ROUTE: &str = "/model/link/{token}";
+const LINK_ROUTE: &str = "/model/link/{purpose}/{token}";
 const CONFIRM_PAGE: &str = "confirm";
 
 /// The service under the settings the model is playing, for the link route to redeem with.
 #[derive(Default)]
 pub struct Playing(Mutex<Option<EmailCodes>>);
 
-/// Redeems a link as an application's handler would, and answers with the verdict as text.
-async fn redeem_link(link: SubmittedLink, playing: Inject<Playing>) -> laravel::Result<String> {
+/// The page the emailed link opens: the word `confirm`, then the address the link was sent to
+/// when it is still open.
+async fn show_link(
+    Params(mut parameters): Params<BTreeMap<String, String>>,
+    playing: Inject<Playing>,
+) -> laravel::Result<String> {
     let codes = playing.0.lock().unwrap().clone().expect("a model is playing");
+    let token = parameters.remove("token").unwrap_or_default();
+    let purpose = Purpose::new(&parameters.remove("purpose").unwrap_or_default()).unwrap();
 
-    Ok(match codes.verify_link(&link).await? {
+    Ok(match codes.link_email(&token, &purpose).await? {
+        Some(email) => format!("{CONFIRM_PAGE} {}", email.as_str()),
+        None => CONFIRM_PAGE.to_owned(),
+    })
+}
+
+/// Redeems a link as an application's handler would, and answers with the verdict as text.
+async fn redeem_link(
+    link: SubmittedLink,
+    Params(mut parameters): Params<BTreeMap<String, String>>,
+    playing: Inject<Playing>,
+) -> laravel::Result<String> {
+    let codes = playing.0.lock().unwrap().clone().expect("a model is playing");
+    let purpose = Purpose::new(&parameters.remove("purpose").unwrap_or_default()).unwrap();
+
+    Ok(match codes.verify_link(&link, &purpose).await? {
         Verdict::Accepted { email, purpose } => format!("accepted {} {}", email.as_str(), purpose.as_str()),
         Verdict::Rejected(reason) => format!("rejected {reason:?}"),
     })
@@ -104,10 +126,15 @@ type Slot = (usize, usize);
 #[derive(Clone, Debug)]
 pub enum Step {
     Issue(Slot),
+    /// Send from a second service whose settings allow more wrong codes, as an application that
+    /// uses `with_config` for one purpose might.
+    IssueElsewhere(Slot),
     /// Type the code from the newest email.
     RightCode(Slot),
     /// Type a code that differs from the newest email's in one character.
     WrongCode(Slot),
+    /// Type a wrong code into the second service. The challenge keeps the limit it was sent with.
+    WrongCodeElsewhere(Slot),
     /// Type something that isn't shaped like a code.
     Gibberish(Slot),
     /// Type the code from an earlier email.
@@ -123,6 +150,16 @@ pub enum Step {
     OlderLink(Slot),
     /// Open a link that was never issued.
     UnknownLink,
+    /// Open the newest email's link on the route for the other purpose.
+    LinkForOtherPurpose(Slot),
+    /// Load the page the newest email's link opens, which names the address without using the
+    /// link up. `older` picks the link from an earlier email, and `elsewhere` loads it on the
+    /// route for the other purpose.
+    ShowLink {
+        slot: Slot,
+        older: bool,
+        elsewhere: bool,
+    },
     /// Ask for the newest email's link with a method other than `POST`, as a mail scanner, a
     /// link preview or a mistaken client would. The second number picks the method.
     LinkByOtherMethod(Slot, usize),
@@ -137,14 +174,18 @@ fn slot() -> impl Strategy<Value = Slot> {
 pub fn steps() -> impl Strategy<Value = Vec<Step>> {
     let step = prop_oneof![
         4 => slot().prop_map(Step::Issue),
+        1 => slot().prop_map(Step::IssueElsewhere),
         3 => slot().prop_map(Step::RightCode),
         4 => slot().prop_map(Step::WrongCode),
+        2 => slot().prop_map(Step::WrongCodeElsewhere),
         1 => slot().prop_map(Step::Gibberish),
         1 => slot().prop_map(Step::OlderCode),
         1 => (slot(), slot()).prop_map(|(at, from)| Step::SomeoneElsesCode { at, from }),
         2 => slot().prop_map(Step::RightLink),
         1 => slot().prop_map(Step::OlderLink),
         1 => Just(Step::UnknownLink),
+        2 => (slot(), any::<bool>(), any::<bool>()).prop_map(|(slot, older, elsewhere)| Step::ShowLink { slot, older, elsewhere }),
+        1 => slot().prop_map(Step::LinkForOtherPurpose),
         3 => (slot(), 0..OTHER_METHODS.len()).prop_map(|(slot, method)| Step::LinkByOtherMethod(slot, method)),
         4 => (1_i64..=400).prop_map(Step::Wait),
         1 => Just(Step::Purge),
@@ -154,10 +195,11 @@ pub fn steps() -> impl Strategy<Value = Vec<Step>> {
 }
 
 /// Settings to play under. The send limits are off: they belong to the framework's rate limiter,
-/// and `tests/package.rs` checks that they are applied.
+/// and `tests/package.rs` checks that they are applied. The daily wrong-code cap is on and low, so
+/// the steps run into it, and the model restates how the rate limiter spends and returns it.
 pub fn settings() -> impl Strategy<Value = EmailCodeConfig> {
-    (2_u32..=4, 60_u32..=600, any::<bool>(), any::<bool>()).prop_map(|(max_attempts, ttl, links, each_secret_once)| {
-        EmailCodeConfig {
+    (2_u32..=4, 60_u32..=600, any::<bool>(), any::<bool>(), 2_u32..=12).prop_map(
+        |(max_attempts, ttl, links, each_secret_once, wrong_codes_per_day)| EmailCodeConfig {
             code_length: 6,
             alphabet: email_code_for_laravel::DEFAULT_ALPHABET.to_owned(),
             ttl,
@@ -166,16 +208,18 @@ pub fn settings() -> impl Strategy<Value = EmailCodeConfig> {
             each_secret_once,
             send_cooldown: 0,
             sends_per_hour: 0,
+            wrong_codes_per_day,
             transaction_attempts: 5,
             prune: true,
-        }
-    })
+        },
+    )
 }
 
 /// What a step did, in terms the model and the service can be compared on.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Outcome {
     Sent,
+    Throttled,
     Accepted(Slot),
     Rejected(Rejection),
     Purged(u64),
@@ -183,6 +227,8 @@ enum Outcome {
     /// The request never reached the code that redeems links: it was turned away, or it got
     /// the page with the button.
     Refused,
+    /// The page with the button, naming the address of this slot when the link was open.
+    Showed(Option<usize>),
 }
 
 /// The newest challenge for a slot, as the model understands it.
@@ -192,6 +238,8 @@ struct Newest {
     link: Option<String>,
     expires_at: i64,
     attempts: u32,
+    /// Wrong codes allowed, from the settings of the service that sent it.
+    max_attempts: u32,
     code_open: bool,
     link_open: bool,
 }
@@ -209,10 +257,34 @@ struct Inbox {
 struct Model {
     settings: EmailCodeConfig,
     inboxes: BTreeMap<Slot, Inbox>,
+    /// For each address and purpose with wrong codes against it, the nanosecond at which its
+    /// daily allowance is whole again.
+    whole_again_at: BTreeMap<Slot, i128>,
 }
 
+const DAY_IN_NANOSECONDS: i128 = 86_400 * 1_000_000_000;
+
 impl Model {
-    fn sent(&mut self, slot: Slot, now: i64, code: String, link: Option<String>) {
+    /// How long one wrong code takes to come back: the day split evenly over the allowance.
+    fn one_wrong_code(&self) -> i128 {
+        (DAY_IN_NANOSECONDS / i128::from(self.settings.wrong_codes_per_day)).max(1)
+    }
+
+    /// Whether the address may have one more wrong code: counting it must not push the moment
+    /// its allowance is whole again more than a day ahead.
+    fn may_guess(&self, slot: Slot, now: i128) -> bool {
+        let whole_again_at = self.whole_again_at.get(&slot).copied().unwrap_or(0).max(now);
+
+        whole_again_at + self.one_wrong_code() <= now + DAY_IN_NANOSECONDS
+    }
+
+    fn count_wrong_code(&mut self, slot: Slot, now: i128) {
+        let one = self.one_wrong_code();
+        let whole_again_at = self.whole_again_at.entry(slot).or_insert(0);
+        *whole_again_at = (*whole_again_at).max(now) + one;
+    }
+
+    fn sent(&mut self, slot: Slot, now: i64, code: String, link: Option<String>, max_attempts: u32) {
         let expires_at = now + i64::from(self.settings.ttl);
         let inbox = self.inboxes.entry(slot).or_default();
 
@@ -226,16 +298,37 @@ impl Model {
             link,
             expires_at,
             attempts: 0,
+            max_attempts,
             code_open: true,
             link_open: true,
         });
     }
 
-    fn type_code(&mut self, slot: Slot, now: i64, typed: &str) -> Outcome {
-        let (max, once) = (self.settings.max_attempts, !self.settings.each_secret_once);
+    /// Types a code. An address out of wrong codes is refused before anything is looked at; a
+    /// wrong code counts against it, and a right one gives it its whole allowance back.
+    fn type_code(&mut self, slot: Slot, now: i64, now_exactly: i128, typed: &str) -> Outcome {
+        if !self.may_guess(slot, now_exactly) {
+            return Outcome::Rejected(Rejection::LockedOut);
+        }
+
+        let outcome = self.check_code(slot, now, typed);
+        match outcome {
+            Outcome::Rejected(Rejection::Wrong) => self.count_wrong_code(slot, now_exactly),
+            Outcome::Accepted(_) => {
+                self.whole_again_at.remove(&slot);
+            }
+            _ => {}
+        }
+
+        outcome
+    }
+
+    fn check_code(&mut self, slot: Slot, now: i64, typed: &str) -> Outcome {
+        let once = !self.settings.each_secret_once;
         let Some(newest) = self.inboxes.get_mut(&slot).and_then(|inbox| inbox.newest.as_mut()) else {
             return Outcome::Rejected(Rejection::NoChallenge);
         };
+        let max = newest.max_attempts;
 
         if newest.attempts >= max {
             return Outcome::Rejected(Rejection::LockedOut);
@@ -262,12 +355,14 @@ impl Model {
         Outcome::Rejected(Rejection::Wrong)
     }
 
-    fn open_link(&mut self, now: i64, link: &str) -> Outcome {
+    /// Opens a link on the route for `purpose`. A link only works on its own purpose's route.
+    fn open_link(&mut self, now: i64, link: &str, purpose: usize) -> Outcome {
         let once = !self.settings.each_secret_once;
 
         for (&slot, inbox) in &mut self.inboxes {
             let Some(newest) = inbox.newest.as_mut() else { continue };
-            if newest.link.as_deref() == Some(link) && newest.link_open && newest.expires_at > now {
+            if slot.1 == purpose && newest.link.as_deref() == Some(link) && newest.link_open && newest.expires_at > now
+            {
                 newest.link_open = false;
                 newest.code_open &= !once;
                 return Outcome::Accepted(slot);
@@ -275,6 +370,18 @@ impl Model {
         }
 
         Outcome::Rejected(Rejection::Wrong)
+    }
+
+    /// The address an open link was sent to. Nothing changes.
+    fn show_link(&self, now: i64, link: &str, purpose: usize) -> Outcome {
+        let open = self.inboxes.iter().find(|(slot, inbox)| {
+            slot.1 == purpose
+                && inbox.newest.as_ref().is_some_and(|newest| {
+                    newest.link.as_deref() == Some(link) && newest.link_open && newest.expires_at > now
+                })
+        });
+
+        Outcome::Showed(open.map(|(slot, _)| slot.0))
     }
 
     fn purge(&mut self, now: i64) -> Outcome {
@@ -324,7 +431,7 @@ fn answered(status: u16, body: &str) -> Result<Outcome, String> {
     let words: Vec<&str> = body.split(' ').collect();
 
     match (status, words.as_slice()) {
-        (405, _) | (200, [CONFIRM_PAGE | ""]) => Ok(Outcome::Refused),
+        (405, _) | (200, [CONFIRM_PAGE | ""] | [CONFIRM_PAGE, _]) => Ok(Outcome::Refused),
         (200, ["accepted", email, purpose]) => Ok(Outcome::Accepted((
             EMAILS.iter().position(|known| known == email).unwrap(),
             PURPOSES.iter().position(|known| known == purpose).unwrap(),
@@ -352,46 +459,79 @@ pub async fn play(app: &Application, codes: &EmailCodes, steps: &[Step]) -> Resu
     let mut model = Model {
         settings: settings.clone(),
         inboxes: BTreeMap::new(),
+        whole_again_at: BTreeMap::new(),
     };
     let failed = |error: laravel::Error| format!("the service failed: {error:?}");
     let start = seconds_now();
     *app.resolve::<Playing>().await.0.lock().unwrap() = Some(codes.clone());
+    let elsewhere = codes
+        .with_config(EmailCodeConfig {
+            max_attempts: settings.max_attempts + 2,
+            ..settings.clone()
+        })
+        .map_err(|error| format!("the second service's settings were refused: {error}"))?;
 
     for (index, step) in steps.iter().enumerate() {
         let now = seconds_now();
-        let typed_code = async |model: &mut Model, slot: Slot, typed: String| {
+        let now_exactly = laravel::now().timestamp().as_nanosecond();
+        let typed_code_into = async |by: &EmailCodes, model: &mut Model, slot: Slot, typed: String| {
             let (email, purpose) = address(slot);
-            let actual = verdict(codes.verify_code(&email, &purpose, &typed).await.map_err(failed)?);
+            let actual = verdict(by.verify_code(&email, &purpose, &typed).await.map_err(failed)?);
 
-            Ok::<_, String>((model.type_code(slot, now, &typed), actual))
+            Ok::<_, String>((model.type_code(slot, now, now_exactly, &typed), actual))
         };
-        let requested = async |method: Method, token: &str| {
-            let response = app.request(method, LINK_ROUTE.replace("{token}", token)).await;
+        let typed_code =
+            async |model: &mut Model, slot: Slot, typed: String| typed_code_into(codes, model, slot, typed).await;
+        let link_uri = |purpose: usize, token: &str| {
+            LINK_ROUTE
+                .replace("{purpose}", PURPOSES[purpose])
+                .replace("{token}", token)
+        };
+        let requested = async |method: Method, purpose: usize, token: &str| {
+            let response = app.request(method, link_uri(purpose, token)).await;
 
             answered(response.status().as_u16(), &response.text())
         };
-        let opened_link = async |model: &mut Model, token: String| {
-            let actual = requested(Method::POST, &token).await?;
+        let opened_link = async |model: &mut Model, purpose: usize, token: String| {
+            let actual = requested(Method::POST, purpose, &token).await?;
 
-            Ok::<_, String>((model.open_link(now, &token), actual))
+            Ok::<_, String>((model.open_link(now, &token, purpose), actual))
         };
 
         let (expected, actual) = match step {
-            Step::Issue(slot) => {
-                let (email, purpose) = address(*slot);
-                let Issue::Sent(challenge) = codes.issue(&email, &purpose).await.map_err(failed)? else {
-                    return Err(format!("step {index}: throttled although the send limits are off"));
+            Step::Issue(slot) | Step::IssueElsewhere(slot) => {
+                let by = if matches!(step, Step::Issue(_)) {
+                    codes
+                } else {
+                    &elsewhere
                 };
-                if challenge.link.is_some() != settings.links {
-                    return Err(format!("step {index}: a link was issued against the settings"));
-                }
-                if challenge.expires_at.as_second() != now + i64::from(settings.ttl) {
-                    return Err(format!("step {index}: the challenge expires at the wrong time"));
-                }
-                let link = challenge.link.as_ref().map(|link| link.expose().to_owned());
-                model.sent(*slot, now, challenge.code.expose().to_owned(), link);
+                let (email, purpose) = address(*slot);
+                let issued = by.issue(&email, &purpose).await.map_err(failed)?;
+                // With the send limits off, only an address out of wrong codes is sent nothing.
+                let expected = if model.may_guess(*slot, now_exactly) {
+                    Outcome::Sent
+                } else {
+                    Outcome::Throttled
+                };
+                match issued {
+                    Issue::Throttled(_) => (expected, Outcome::Throttled),
+                    Issue::Sent(challenge) => {
+                        if challenge.link.is_some() != settings.links {
+                            return Err(format!("step {index}: a link was issued against the settings"));
+                        }
+                        if challenge.expires_at.as_second() != now + i64::from(settings.ttl) {
+                            return Err(format!("step {index}: the challenge expires at the wrong time"));
+                        }
+                        // Only a challenge that was really sent goes into the model.
+                        if expected == Outcome::Sent {
+                            let link = challenge.link.as_ref().map(|link| link.expose().to_owned());
+                            let code = challenge.code.expose().to_owned();
+                            model.sent(*slot, now, code, link, by.config().max_attempts);
+                        }
 
-                (Outcome::Sent, Outcome::Sent)
+                        (expected, Outcome::Sent)
+                    }
+                }
             }
             Step::RightCode(slot) => {
                 let typed = model
@@ -402,6 +542,10 @@ pub async fn play(app: &Application, codes: &EmailCodes, steps: &[Step]) -> Resu
             Step::WrongCode(slot) => {
                 let typed = near_miss(model.newest_code(*slot).as_deref(), &settings);
                 typed_code(&mut model, *slot, typed).await?
+            }
+            Step::WrongCodeElsewhere(slot) => {
+                let typed = near_miss(model.newest_code(*slot).as_deref(), &settings);
+                typed_code_into(&elsewhere, &mut model, *slot, typed).await?
             }
             Step::Gibberish(slot) => typed_code(&mut model, *slot, "not a code!".to_owned()).await?,
             Step::OlderCode(slot) => {
@@ -420,22 +564,57 @@ pub async fn play(app: &Application, codes: &EmailCodes, steps: &[Step]) -> Resu
                     .inboxes
                     .get(slot)
                     .and_then(|inbox| inbox.newest.as_ref()?.link.clone());
-                opened_link(&mut model, link.unwrap_or("f".repeat(43))).await?
+                opened_link(&mut model, slot.1, link.unwrap_or("f".repeat(43))).await?
             }
             Step::OlderLink(slot) => {
                 let link = model
                     .inboxes
                     .get(slot)
                     .and_then(|inbox| inbox.older_links.last().cloned());
-                opened_link(&mut model, link.unwrap_or("e".repeat(43))).await?
+                opened_link(&mut model, slot.1, link.unwrap_or("e".repeat(43))).await?
             }
-            Step::UnknownLink => opened_link(&mut model, "0".repeat(43)).await?,
+            Step::UnknownLink => opened_link(&mut model, 0, "0".repeat(43)).await?,
+            Step::LinkForOtherPurpose(slot) => {
+                let link = model
+                    .inboxes
+                    .get(slot)
+                    .and_then(|inbox| inbox.newest.as_ref()?.link.clone());
+                opened_link(&mut model, 1 - slot.1, link.unwrap_or("b".repeat(43))).await?
+            }
+            Step::ShowLink { slot, older, elsewhere } => {
+                let link = model.inboxes.get(slot).and_then(|inbox| {
+                    if *older {
+                        inbox.older_links.last().cloned()
+                    } else {
+                        inbox.newest.as_ref()?.link.clone()
+                    }
+                });
+                let link = link.unwrap_or("c".repeat(43));
+                let purpose = if *elsewhere { 1 - slot.1 } else { slot.1 };
+                let response = app.request(Method::GET, link_uri(purpose, &link)).await;
+                let body = response.text();
+                let actual = match body.split(' ').collect::<Vec<_>>().as_slice() {
+                    [CONFIRM_PAGE] if response.status() == 200 => Outcome::Showed(None),
+                    [CONFIRM_PAGE, email] if response.status() == 200 => {
+                        Outcome::Showed(EMAILS.iter().position(|known| known == email))
+                    }
+                    _ => {
+                        return Err(format!(
+                            "step {index}: the link page answered {}: {body}",
+                            response.status()
+                        ));
+                    }
+                };
+
+                // The model is left alone: showing the page must not use up the link or the code.
+                (model.show_link(now, &link, purpose), actual)
+            }
             Step::LinkByOtherMethod(slot, method) => {
                 let link = model
                     .inboxes
                     .get(slot)
                     .and_then(|inbox| inbox.newest.as_ref()?.link.clone());
-                let actual = requested(OTHER_METHODS[*method].clone(), &link.unwrap_or("d".repeat(43))).await?;
+                let actual = requested(OTHER_METHODS[*method].clone(), slot.1, &link.unwrap_or("d".repeat(43))).await?;
 
                 // The model is left alone: a refused request must not use up the link or the code.
                 (Outcome::Refused, actual)

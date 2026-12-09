@@ -208,7 +208,9 @@ async fn a_link_signs_in_once_and_closes_the_code() -> laravel::Result<()> {
         let challenge = send(&codes, &ada()).await;
         let link = challenge.link.expect("links are on");
 
-        let verdict = codes.verify_link(&SubmittedLink::deliberate(link.expose())).await?;
+        let verdict = codes
+            .verify_link(&SubmittedLink::deliberate(link.expose()), &Purpose::sign_in())
+            .await?;
         assert_eq!(
             verdict,
             Verdict::Accepted {
@@ -218,7 +220,9 @@ async fn a_link_signs_in_once_and_closes_the_code() -> laravel::Result<()> {
         );
 
         assert_eq!(
-            codes.verify_link(&SubmittedLink::deliberate(link.expose())).await?,
+            codes
+                .verify_link(&SubmittedLink::deliberate(link.expose()), &Purpose::sign_in())
+                .await?,
             rejected(Rejection::Wrong)
         );
         assert_eq!(
@@ -246,7 +250,7 @@ async fn the_code_and_link_can_each_work_once() -> laravel::Result<()> {
 
         assert!(
             codes
-                .verify_link(&SubmittedLink::deliberate(link.expose()))
+                .verify_link(&SubmittedLink::deliberate(link.expose()), &Purpose::sign_in())
                 .await?
                 .is_accepted()
         );
@@ -258,7 +262,7 @@ async fn the_code_and_link_can_each_work_once() -> laravel::Result<()> {
         );
         assert!(
             !codes
-                .verify_link(&SubmittedLink::deliberate(link.expose()))
+                .verify_link(&SubmittedLink::deliberate(link.expose()), &Purpose::sign_in())
                 .await?
                 .is_accepted()
         );
@@ -292,7 +296,9 @@ async fn a_new_email_closes_a_link_whose_code_was_already_used() -> laravel::Res
         send(&codes, &ada()).await;
 
         assert_eq!(
-            codes.verify_link(&SubmittedLink::deliberate(link.expose())).await?,
+            codes
+                .verify_link(&SubmittedLink::deliberate(link.expose()), &Purpose::sign_in())
+                .await?,
             rejected(Rejection::Wrong)
         );
 
@@ -348,6 +354,34 @@ async fn the_purge_command_deletes_only_expired_challenges(app: Application) -> 
             .select_as::<String>()
             .await?,
         ["grace@example.test"]
+    );
+
+    Ok(())
+}
+
+/// A challenge sent before the release that records each challenge's limit has none, and keeps
+/// the limit of the service that checks it.
+#[laravel::test(app = create)]
+async fn a_challenge_from_before_its_limit_was_recorded_uses_the_service_limit(
+    app: Application,
+) -> laravel::Result<()> {
+    let codes = app.resolve::<EmailCodes>().await;
+    let challenge = send(&codes, &ada()).await;
+    db::query!("UPDATE email_code_challenges SET max_attempts = NULL")
+        .statement()
+        .await?;
+
+    for _ in 0..codes.config().max_attempts {
+        assert_eq!(
+            codes.verify_code(&ada(), &Purpose::sign_in(), "AAAAAA").await?,
+            rejected(Rejection::Wrong)
+        );
+    }
+    assert_eq!(
+        codes
+            .verify_code(&ada(), &Purpose::sign_in(), challenge.code.expose())
+            .await?,
+        rejected(Rejection::LockedOut)
     );
 
     Ok(())

@@ -14,7 +14,7 @@ Passwordless sign-in for [Laravel for Rust](https://laravel.com/rust): the perso
 ```rust
 let challenge = match codes.issue(&email, &Purpose::sign_in()).await? {
     Issue::Sent(challenge) => challenge,
-    Issue::Throttled { retry_after, .. } => return wait(retry_after),
+    Issue::Throttled(throttled) => return wait(throttled.retry_after()),
 };
 mail::to(email.as_str()).send(SignInCode::new(&challenge)).await?;
 
@@ -35,12 +35,12 @@ Your application keeps the parts that are specific to it: the pages, the email, 
 This is what the crate is designed to do. It is not a guarantee: the crate has not had an independent security audit, it is version 0.1, and how safe sign-in is in your application also depends on the parts that stay yours. If you find a case where it doesn't do what is described here, please report it as [SECURITY.md](SECURITY.md) says.
 
 - **Store only hashes.** The database is meant to hold an HMAC-SHA-256 of each code and link token, under a key derived from `APP_KEY`, and never the code or token itself. The aim is that a copy of the database without `APP_KEY` is not enough to recover a code or check a guess. Hashes are cleared when the code is used, replaced or locked out.
-- **Make codes hard to guess.** By default a code is 6 characters from 31 (no `0`/`O` or `1`/`I`/`L`), valid for 15 minutes, and burned after 5 wrong tries, which gives a guesser roughly 1 chance in 177 million per challenge. The application refuses to boot with settings that would give a guesser better than 1 in a million per challenge, so a 6-digit numeric code is rejected, with the length that would pass. This limits guessing against one challenge; it does not stop someone requesting many challenges, which is what the send limits and your own rate limiting are for.
+- **Make codes hard to guess.** By default a code is 6 characters from 31 (no `0`/`O` or `1`/`I`/`L`), valid for 15 minutes, and burned after 5 wrong tries, which gives a guesser roughly 1 chance in 177 million per challenge. The application refuses to boot with settings that would give a guesser better than 1 in a million per challenge, so a 6-digit numeric code is rejected, with the length that would pass. Across challenges, one address gets 25 wrong codes a day by default, counted in Laravel's rate limiter. Past that, codes for the address are refused, right or wrong, and no new ones are sent until the allowance comes back (one wrong code's worth about every hour). Someone who knows an address can use that up with 25 wrong guesses and keep its owner out for the day, so rate-limit by IP address too.
 - **Count attempts under a lock.** The newest challenge is locked while a guess is checked and counted (a row lock, or SQLite's write lock), with the aim that racing requests are handled one at a time and don't get extra guesses.
 - **Single use.** Redeeming happens under the same lock, so that of two requests with the same code, one should win. A new email closes the previous one.
 - **Bind to the address and purpose.** A code is meant to work only for the email it was sent to and the purpose it was issued for (sign-in, account deletion, and so on).
 - **Limit sends.** By default one address can be sent a new code 30 seconds after the last one, and about 5 an hour. This uses Laravel's rate limiter, so it lives in your cache store and is only as reliable as that store.
-- **Keep look-alike addresses apart.** Rows are found by a keyed hash of the address and purpose, not by comparing the address as text, so that a database that ignores case or accents (MySQL and MariaDB by default) doesn't treat `josé@` and `jose@` as the same recipient.
+- **Addresses in one form.** `Email::parse` lowercases the address, writes an international domain in its ASCII `xn--` form (as the mailer does), and refuses local parts with anything but ASCII letters, digits and ``!#$%&'*+/=?^_`{|}~-``. Rows are found by a keyed hash of the address and purpose, not by comparing the address as text. If your users table is on MySQL or MariaDB, whose default collations ignore accents, give its email column a binary collation (`table.string("email").collation("utf8mb4_bin")`).
 - **One answer for every failure.** `Verdict::Rejected` carries the reason for your logs; `Rejection::MESSAGE` is one message to show the person whatever the reason was. The crate does not try to make the timing of different failures identical.
 - **Careful handling of secrets.** Hashes are compared in constant time, codes and tokens come from operating-system randomness through Laravel's `str::random` with every character equally likely, secrets are redacted from `Debug` output and zeroed when dropped on a best-effort basis, and `unsafe` code is forbidden crate-wide.
 - **Magic links.** A link token is 43 random characters (about 256 bits) and is redeemed only when you call `verify_link`. That takes a `SubmittedLink`, which a handler is only given on a `POST` route the crate registers, so redeeming from a `GET` doesn't compile. See [Magic links](#magic-links).
@@ -142,7 +142,7 @@ Two rules matter for links:
 1. **The `GET` must do nothing.** Mail scanners and browsers open links on their own. Make the linked page show a "Sign in" button that submits a form to the same address, and redeem the link in that `POST`, behind CSRF protection:
 
    ```rust
-   use email_code_for_laravel::{EmailCodes, LinkRoutes, Rejection, SubmittedLink, Verdict};
+   use email_code_for_laravel::{EmailCodes, LinkRoutes, Purpose, Rejection, SubmittedLink, Verdict};
 
    pub fn routes(route: &mut Router) {
        route.get("/login/link/{token}", show);        // the page with the button
@@ -150,7 +150,7 @@ Two rules matter for links:
    }
 
    pub async fn store(link: SubmittedLink, codes: Inject<EmailCodes>) -> laravel::Result<Redirect> {
-       match codes.verify_link(&link).await? {
+       match codes.verify_link(&link, &Purpose::sign_in()).await? {
            Verdict::Accepted { email, .. } => Ok(Redirect::to("/dashboard")),
            Verdict::Rejected(_) => Err(laravel::abort_with(422, Rejection::MESSAGE)),
        }
@@ -158,6 +158,18 @@ Two rules matter for links:
    ```
 
    `verify_link` takes a `SubmittedLink`, and a handler is only given one as its first argument on a route registered with `post_link`, which registers a `POST` and nothing else. Passing the same handler to `route.get` is a compile error, because `SubmittedLink` can't be read from a request anywhere else. The handler's other arguments are the usual ones.
+
+   Let the `GET` page name the address the link was sent to, with `codes.link_email(&token, &purpose)`, which looks the link up without using it:
+
+   ```rust
+   pub async fn show(Params(mut parameters): Params<BTreeMap<String, String>>, codes: Inject<EmailCodes>) -> laravel::Result<Html> {
+       let token = parameters.remove("token").unwrap_or_default();
+       let email = codes.link_email(&token, &Purpose::sign_in()).await?; // None once it is used, replaced or expired
+       // Render "Sign in as {email}?" with the button, or "This link has expired" when it is None.
+   }
+   ```
+
+   Keep the button visible rather than submitting the form with a script, so the person sees the address before signing in.
 
    If the token reaches you another way, such as a JSON body, `SubmittedLink::deliberate(&token)` builds one by hand. Nothing checks the request then, so keeping `GET` requests away from that code is up to you.
 2. **Decide what the first use closes.** By default, using the link closes the code and the other way round. Mail apps often open the link in a different browser than the one waiting for the code; set `EMAIL_CODE_EACH_SECRET_ONCE=true` to let the code and the link each work once, so the waiting browser can still sign in.
@@ -185,6 +197,7 @@ codes.issue(&email, &deleting).await?;
 | `EMAIL_CODE_EACH_SECRET_ONCE` | `false` | Let the code and the link each work once |
 | `EMAIL_CODE_SEND_COOLDOWN` | `30` | Seconds before another send to the same address (`0` turns it off) |
 | `EMAIL_CODE_SENDS_PER_HOUR` | `5` | Sends to one address per hour (`0` turns it off) |
+| `EMAIL_CODE_WRONG_CODES_PER_DAY` | `25` | Wrong codes one address may get per day across all its challenges (`0` turns it off; it and `EMAIL_CODE_SENDS_PER_HOUR` can't both be `0`) |
 | `EMAIL_CODE_TRANSACTION_ATTEMPTS` | `5` | Times a redeem or send transaction is run if the database aborts it for a deadlock |
 | `EMAIL_CODE_PRUNE` | `true` | Schedule `email-code:purge` hourly |
 

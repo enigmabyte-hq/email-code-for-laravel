@@ -19,7 +19,7 @@ use proptest::strategy::{Strategy, ValueTree};
 use proptest::test_runner::{Config, TestRunner};
 
 async fn redeem(link: SubmittedLink, codes: Inject<EmailCodes>) -> laravel::Result<&'static str> {
-    Ok(if codes.verify_link(&link).await?.is_accepted() {
+    Ok(if codes.verify_link(&link, &Purpose::sign_in()).await?.is_accepted() {
         "accepted"
     } else {
         "rejected"
@@ -30,7 +30,7 @@ async fn redeem(link: SubmittedLink, codes: Inject<EmailCodes>) -> laravel::Resu
 async fn redeem_alone(link: SubmittedLink) -> laravel::Result<&'static str> {
     let codes = laravel::resolve::<EmailCodes>().await?;
 
-    Ok(if codes.verify_link(&link).await?.is_accepted() {
+    Ok(if codes.verify_link(&link, &Purpose::sign_in()).await?.is_accepted() {
         "accepted"
     } else {
         "rejected"
