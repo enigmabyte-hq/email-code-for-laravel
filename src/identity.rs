@@ -2,7 +2,9 @@
 
 use std::fmt;
 
-/// An email address in the one form the crate compares and stores: trimmed and lowercased.
+/// An email address in the one form the crate compares and stores: ASCII, lowercase, with an
+/// international domain written in its `xn--` form, as the mailer writes it. `bob@münchen.de` is
+/// stored as `bob@xn--mnchen-3ya.de`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Email(String);
 
@@ -11,16 +13,40 @@ pub struct Email(String);
 #[error("that is not a usable email address")]
 pub struct InvalidEmail;
 
-impl Email {
-    /// Normalises an address. This checks shape only (one `@` with something on both sides, no
-    /// spaces or control characters, at most 254 bytes); whether mail arrives is what the code proves.
-    pub fn parse(input: &str) -> Result<Self, InvalidEmail> {
-        let email = input.trim().to_lowercase();
-        let shaped = email.len() <= 254
-            && !email.chars().any(|c| c.is_whitespace() || c.is_control())
-            && matches!(email.split_once('@'), Some((local, domain)) if !local.is_empty() && !domain.is_empty() && !domain.contains('@'));
+/// The characters a local part may hold besides letters and digits, with dots between them.
+const LOCAL_PUNCTUATION: &[u8] = b"!#$%&'*+/=?^_`{|}~-";
 
-        shaped.then_some(Self(email)).ok_or(InvalidEmail)
+impl Email {
+    /// Normalises an address: one `@`, a local part of ASCII letters, digits and
+    /// `` !#$%&'*+/=?^_`{|}~- `` with single dots between them (at most 64 bytes), and a domain
+    /// that IDNA can write in ASCII. Both parts are lowercased and the whole is at most 254 bytes.
+    ///
+    /// Quoted local parts and local parts with other characters are refused. This checks shape
+    /// only; whether mail arrives is what the code shows.
+    pub fn parse(input: &str) -> Result<Self, InvalidEmail> {
+        let (local, domain) = input.trim().split_once('@').ok_or(InvalidEmail)?;
+        let local_fits = (1..=64).contains(&local.len())
+            && local.split('.').all(|atom| {
+                !atom.is_empty()
+                    && atom
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || LOCAL_PUNCTUATION.contains(&c))
+            });
+        if !local_fits {
+            return Err(InvalidEmail);
+        }
+
+        let domain = idna::domain_to_ascii_strict(domain).map_err(|_| InvalidEmail)?;
+        if domain.is_empty() || domain.ends_with('.') {
+            return Err(InvalidEmail);
+        }
+
+        let email = format!("{}@{domain}", local.to_ascii_lowercase());
+        if email.len() > 254 {
+            return Err(InvalidEmail);
+        }
+
+        Ok(Self(email))
     }
 
     /// The normalised address.
@@ -99,17 +125,54 @@ mod tests {
             "ada\t@example.test",
             "ada\u{a0}@example.test",
             "ada\u{7}@example.test",
+            "josé@example.test",
+            "ada(comment)@example.test",
+            "\"ada\"@example.test",
+            "ada<grace@example.test",
+            "ada,grace@example.test",
+            ".ada@example.test",
+            "ada.@example.test",
+            "a..da@example.test",
+            "ada@example.test.",
+            "ada@exa_mple.test",
+            "ada@-example.test",
         ] {
             assert_eq!(Email::parse(input), Err(InvalidEmail), "{input:?}");
         }
     }
 
     #[test]
-    fn an_address_may_be_254_bytes_and_no_longer() {
-        let address = |local: usize| format!("{}@example.test", "a".repeat(local));
+    fn international_domains_are_written_in_ascii() {
+        let email = Email::parse("Bob@MÜNCHEN.de").unwrap();
 
-        assert_eq!(Email::parse(&address(241)).unwrap().as_str().len(), 254);
-        assert_eq!(Email::parse(&address(242)), Err(InvalidEmail));
+        assert_eq!(email.as_str(), "bob@xn--mnchen-3ya.de");
+        assert_eq!(Email::parse("bob@xn--mnchen-3ya.de"), Ok(email));
+        assert_eq!(
+            Email::parse("bob@ｅｘａｍｐｌｅ.test").unwrap().as_str(),
+            "bob@example.test"
+        );
+        assert_ne!(Email::parse("bob@münchen.de"), Email::parse("bob@munchen.de"));
+    }
+
+    #[test]
+    fn an_address_may_be_254_bytes_with_a_64_byte_local_part() {
+        let address = |last: usize| {
+            format!(
+                "{}@{}.{}.{}.test",
+                "a".repeat(64),
+                "b".repeat(61),
+                "c".repeat(61),
+                "d".repeat(last)
+            )
+        };
+
+        assert_eq!(Email::parse(&address(60)).unwrap().as_str().len(), 254);
+        assert_eq!(Email::parse(&address(61)), Err(InvalidEmail));
+        assert!(Email::parse(&format!("{}@example.test", "a".repeat(64))).is_ok());
+        assert_eq!(
+            Email::parse(&format!("{}@example.test", "a".repeat(65))),
+            Err(InvalidEmail)
+        );
     }
 
     #[test]
@@ -132,14 +195,14 @@ mod tests {
                 let (local, domain) = email.as_str().split_once('@').unwrap();
                 prop_assert!(!local.is_empty() && !domain.is_empty() && !domain.contains('@'));
                 prop_assert!(email.as_str().len() <= 254);
-                prop_assert!(!email.as_str().chars().any(|c| c.is_whitespace() || c.is_control()));
+                prop_assert!(email.as_str().bytes().all(|c| c.is_ascii_graphic() && !c.is_ascii_uppercase()));
                 prop_assert_eq!(Email::parse(email.as_str()), Ok(email.clone()));
             }
         }
 
         /// Case and surrounding space never make two addresses out of one.
         #[test]
-        fn case_and_padding_do_not_change_the_address(local in "[a-z0-9.+_-]{1,20}", domain in "[a-z0-9-]{1,20}\\.[a-z]{2,6}") {
+        fn case_and_padding_do_not_change_the_address(local in "[a-z0-9+_-]{1,10}(\\.[a-z0-9+_-]{1,9})?", domain in "[a-z0-9]{1,20}\\.[a-z]{2,6}") {
             let plain = Email::parse(&format!("{local}@{domain}")).unwrap();
             let shouted = Email::parse(&format!("  {}@{} ", local.to_uppercase(), domain.to_uppercase())).unwrap();
 

@@ -90,8 +90,9 @@ fn look_alike_addresses() -> impl Strategy<Value = (String, String)> {
 }
 
 /// MySQL and MariaDB compare text without regard to accents or case by default, and PostgreSQL
-/// and SQLite compare it exactly. Whatever the database does, a challenge for one address is
-/// invisible to a look-alike address: it can't redeem it, use up its attempts or replace it.
+/// and SQLite compare it exactly. A look-alike is refused (a local part outside ASCII), or is the
+/// same address once its domain is written in ASCII, or else its challenges are kept apart from
+/// the first address's: it can't redeem them, use up their attempts or replace them.
 #[laravel::test]
 async fn look_alike_addresses_never_share_a_challenge() {
     let app = unthrottled().create();
@@ -102,10 +103,18 @@ async fn look_alike_addresses_never_share_a_challenge() {
     app.scope(async || {
         let codes = app.resolve::<EmailCodes>().await;
 
+        let mut distinct = 0;
         for _ in 0..cases() {
             let (first, second) = inputs.new_tree(&mut runner).unwrap().current();
-            let (first, second) = (Email::parse(&first).unwrap(), Email::parse(&second).unwrap());
-            assert_ne!(first, second);
+            let first = Email::parse(&first).unwrap();
+            let Ok(second) = Email::parse(&second) else {
+                continue;
+            };
+            if first == second {
+                assert!(second.as_str().is_ascii());
+                continue;
+            }
+            distinct += 1;
             db::table("email_code_challenges").delete().await.unwrap();
             laravel::cache::flush().await.unwrap();
 
@@ -138,19 +147,24 @@ async fn look_alike_addresses_never_share_a_challenge() {
                 }
             );
         }
+
+        assert!(
+            distinct > cases() / 10,
+            "only {distinct} look-alike pairs were distinct addresses"
+        );
     })
     .await;
 }
 
-/// What goes into the table comes back unchanged on every database: addresses of any script and
-/// length, and expiry times anywhere a clock could be.
+/// What goes into the table comes back unchanged on every database: addresses of any length with
+/// domains in any script, and expiry times anywhere a clock could be.
 #[laravel::test]
 async fn links_return_the_exact_address_and_purpose_on_every_database() {
     let app = unthrottled().with_env("EMAIL_CODE_LINKS", "true").create();
     let mut runner = runner();
     let inputs = (
-        "\\PC{1,60}",
-        "[\\p{L}\\p{N}.-]{1,180}",
+        "[a-zA-Z0-9!#$%&'*+/=?^_`{|}~-]{1,30}(\\.[a-zA-Z0-9!#$%&'*+/=?^_`{|}~-]{1,30})?",
+        "[a-zà-öø-ÿа-яα-ω一-龥0-9]{1,30}(\\.[a-zà-öø-ÿа-яα-ω一-龥0-9]{1,30}){0,3}",
         "[a-z0-9_-]{1,64}",
         0_i64..=4_000_000_000,
     );
@@ -158,11 +172,13 @@ async fn links_return_the_exact_address_and_purpose_on_every_database() {
     app.scope(async || {
         let codes = app.resolve::<EmailCodes>().await;
 
+        let mut parsed = 0;
         for _ in 0..cases() {
             let (local, domain, purpose, at) = inputs.new_tree(&mut runner).unwrap().current();
             let Ok(email) = Email::parse(&format!("{local}@{domain}")) else {
                 continue;
             };
+            parsed += 1;
             let purpose = Purpose::new(&purpose).unwrap();
             app.travel_to(laravel::time::Timestamp::from_second(at).unwrap());
 
@@ -176,6 +192,8 @@ async fn links_return_the_exact_address_and_purpose_on_every_database() {
                 .unwrap();
             assert_eq!(verdict, Verdict::Accepted { email, purpose });
         }
+
+        assert!(parsed > cases() / 2, "only {parsed} addresses parsed");
     })
     .await;
 }
