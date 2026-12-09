@@ -18,7 +18,7 @@ use laravel::queue::{Queueable, job};
 use proptest::strategy::{Strategy, ValueTree};
 use proptest::test_runner::{Config, TestRunner};
 
-laravel::db::migrations!(fn queue_tables = "tests/migrations");
+laravel::db::migrations!(fn test_tables = "tests/migrations");
 
 /// An application whose queue is the real `jobs` table. Tests otherwise run jobs on the spot.
 fn configure() -> ApplicationBuilder {
@@ -29,7 +29,7 @@ fn configure() -> ApplicationBuilder {
             ("EMAIL_CODE_SEND_COOLDOWN", "0"),
             ("EMAIL_CODE_SENDS_PER_HOUR", "0"),
         ])
-        .with_migrations(queue_tables())
+        .with_migrations(test_tables())
 }
 
 /// The sign-in email, holding the secrets as the crate's own types.

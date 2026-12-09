@@ -6,11 +6,13 @@
 mod common;
 
 use email_code_for_laravel::{Challenge, Email, EmailCodes, Issue, Purpose, Rejection, SubmittedLink, Verdict};
-use laravel::db;
+use laravel::db::{self, values};
 use laravel::foundation::ApplicationBuilder;
 use proptest::prelude::*;
 use proptest::strategy::{Strategy, ValueTree};
 use proptest::test_runner::{Config, TestRunner};
+
+laravel::db::migrations!(fn test_tables = "tests/migrations");
 
 /// How many random cases each test plays. Raise it with `EMAIL_CODE_TEST_CASES` for a longer run.
 fn cases() -> u32 {
@@ -152,6 +154,74 @@ async fn look_alike_addresses_never_share_a_challenge() {
             distinct > cases() / 10,
             "only {distinct} look-alike pairs were distinct addresses"
         );
+    })
+    .await;
+}
+
+/// The emails in the users table that a lookup by `email = ?` finds for this address.
+async fn users_matching(email: &str) -> Vec<String> {
+    let rows = db::query!("SELECT email FROM users WHERE email = {email}")
+        .select()
+        .await
+        .unwrap();
+
+    let mut found: Vec<String> = rows.iter().map(|row| row.try_get("email").unwrap()).collect();
+    found.sort();
+    found
+}
+
+/// An application finds the account for a verified address with `email = ?` on a users table
+/// in the database's default collation. MySQL and MariaDB match look-alikes there by default,
+/// which the first check shows; addresses from `Email::parse` each find only their own row.
+#[laravel::test]
+async fn parsed_addresses_find_only_their_own_user() {
+    let app = common::configure().with_migrations(test_tables()).create();
+    let mut runner = runner();
+    let inputs = (look_alike_addresses(), any::<bool>());
+    let database = std::env::var("DATABASE_URL").unwrap_or_default();
+    let folds_accents = database.starts_with("mysql") || database.starts_with("mariadb");
+
+    app.scope(async || {
+        db::table("users")
+            .insert(values! { email: "bob@gmaíl.com" })
+            .await
+            .unwrap();
+        assert_eq!(
+            users_matching("bob@gmail.com").await.len(),
+            usize::from(folds_accents),
+            "the users table's collation on {database:?} isn't the one this test expects"
+        );
+
+        let mut checked = 0;
+        for _ in 0..cases() {
+            let ((first, second), shout) = inputs.new_tree(&mut runner).unwrap().current();
+            let second = if shout { second.to_uppercase() } else { second };
+            let (Ok(first), Ok(second)) = (Email::parse(&first), Email::parse(&second)) else {
+                continue;
+            };
+            db::table("users").delete().await.unwrap();
+            db::table("users")
+                .insert(values! { email: first.as_str() })
+                .await
+                .unwrap();
+            if first != second {
+                db::table("users")
+                    .insert(values! { email: second.as_str() })
+                    .await
+                    .unwrap();
+            }
+
+            for email in [&first, &second] {
+                assert_eq!(
+                    users_matching(email.as_str()).await,
+                    vec![email.as_str().to_owned()],
+                    "{first} and {second}"
+                );
+            }
+            checked += 1;
+        }
+
+        assert!(checked > cases() / 4, "only {checked} pairs were checked");
     })
     .await;
 }
