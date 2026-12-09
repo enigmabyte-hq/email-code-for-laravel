@@ -156,6 +156,18 @@ Two rules matter for links:
 
    `verify_link` takes a `SubmittedLink`, and a handler is only given one as its first argument on a route registered with `post_link`, which registers a `POST` and nothing else. Passing the same handler to `route.get` is a compile error, because `SubmittedLink` can't be read from a request anywhere else. The handler's other arguments are the usual ones.
 
+   Let the `GET` page name the address the link was sent to, with `codes.link_email(&token)`, which looks the link up without using it:
+
+   ```rust
+   pub async fn show(Params(mut parameters): Params<BTreeMap<String, String>>, codes: Inject<EmailCodes>) -> laravel::Result<Html> {
+       let token = parameters.remove("token").unwrap_or_default();
+       let email = codes.link_email(&token).await?; // None once it is used, replaced or expired
+       // Render "Sign in as {email}?" with the button, or "This link has expired" when it is None.
+   }
+   ```
+
+   Keep the button visible rather than submitting the form with a script, so the person sees the address before signing in.
+
    If the token reaches you another way, such as a JSON body, `SubmittedLink::deliberate(&token)` builds one by hand. Nothing checks the request then, so keeping `GET` requests away from that code is up to you.
 2. **Decide what the first use closes.** By default, using the link closes the code and the other way round. Mail apps often open the link in a different browser than the one waiting for the code; set `EMAIL_CODE_EACH_SECRET_ONCE=true` to let the code and the link each work once, so the waiting browser can still sign in.
 

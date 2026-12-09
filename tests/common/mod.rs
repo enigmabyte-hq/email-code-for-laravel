@@ -17,6 +17,7 @@ use email_code_for_laravel::{
 use laravel::axum::http::Method;
 use laravel::container::Inject;
 use laravel::foundation::ApplicationBuilder;
+use laravel::routing::Params;
 use laravel::testing::prelude::*;
 use proptest::prelude::*;
 
@@ -51,9 +52,9 @@ pub fn configure() -> ApplicationBuilder {
         })
         .with_routing(|routing, _| {
             routing.web(|route| {
-                // As an application would: the emailed link opens a page that redeems nothing,
-                // and the page's button posts to the same address.
-                route.get(LINK_ROUTE, async || CONFIRM_PAGE);
+                // As an application would: the emailed link opens a page that redeems nothing and
+                // names the address, and the page's button posts to the same address.
+                route.get(LINK_ROUTE, show_link);
                 route.post_link(LINK_ROUTE, redeem_link);
             });
         })
@@ -66,6 +67,21 @@ const CONFIRM_PAGE: &str = "confirm";
 /// The service under the settings the model is playing, for the link route to redeem with.
 #[derive(Default)]
 pub struct Playing(Mutex<Option<EmailCodes>>);
+
+/// The page the emailed link opens: the word `confirm`, then the address the link was sent to
+/// when it is still open.
+async fn show_link(
+    Params(mut parameters): Params<BTreeMap<String, String>>,
+    playing: Inject<Playing>,
+) -> laravel::Result<String> {
+    let codes = playing.0.lock().unwrap().clone().expect("a model is playing");
+    let token = parameters.remove("token").unwrap_or_default();
+
+    Ok(match codes.link_email(&token).await? {
+        Some(email) => format!("{CONFIRM_PAGE} {}", email.as_str()),
+        None => CONFIRM_PAGE.to_owned(),
+    })
+}
 
 /// Redeems a link as an application's handler would, and answers with the verdict as text.
 async fn redeem_link(link: SubmittedLink, playing: Inject<Playing>) -> laravel::Result<String> {
@@ -123,6 +139,9 @@ pub enum Step {
     OlderLink(Slot),
     /// Open a link that was never issued.
     UnknownLink,
+    /// Load the page the newest email's link opens, which names the address without using the
+    /// link up. The flag picks the link from an earlier email instead.
+    ShowLink(Slot, bool),
     /// Ask for the newest email's link with a method other than `POST`, as a mail scanner, a
     /// link preview or a mistaken client would. The second number picks the method.
     LinkByOtherMethod(Slot, usize),
@@ -145,6 +164,7 @@ pub fn steps() -> impl Strategy<Value = Vec<Step>> {
         2 => slot().prop_map(Step::RightLink),
         1 => slot().prop_map(Step::OlderLink),
         1 => Just(Step::UnknownLink),
+        2 => (slot(), any::<bool>()).prop_map(|(slot, older)| Step::ShowLink(slot, older)),
         3 => (slot(), 0..OTHER_METHODS.len()).prop_map(|(slot, method)| Step::LinkByOtherMethod(slot, method)),
         4 => (1_i64..=400).prop_map(Step::Wait),
         1 => Just(Step::Purge),
@@ -183,6 +203,8 @@ enum Outcome {
     /// The request never reached the code that redeems links: it was turned away, or it got
     /// the page with the button.
     Refused,
+    /// The page with the button, naming the address of this slot when the link was open.
+    Showed(Option<usize>),
 }
 
 /// The newest challenge for a slot, as the model understands it.
@@ -277,6 +299,17 @@ impl Model {
         Outcome::Rejected(Rejection::Wrong)
     }
 
+    /// The address an open link was sent to. Nothing changes.
+    fn show_link(&self, now: i64, link: &str) -> Outcome {
+        let open = self.inboxes.iter().find(|(_, inbox)| {
+            inbox.newest.as_ref().is_some_and(|newest| {
+                newest.link.as_deref() == Some(link) && newest.link_open && newest.expires_at > now
+            })
+        });
+
+        Outcome::Showed(open.map(|(slot, _)| slot.0))
+    }
+
     fn purge(&mut self, now: i64) -> Outcome {
         let mut purged = 0;
 
@@ -324,7 +357,7 @@ fn answered(status: u16, body: &str) -> Result<Outcome, String> {
     let words: Vec<&str> = body.split(' ').collect();
 
     match (status, words.as_slice()) {
-        (405, _) | (200, [CONFIRM_PAGE | ""]) => Ok(Outcome::Refused),
+        (405, _) | (200, [CONFIRM_PAGE | ""] | [CONFIRM_PAGE, _]) => Ok(Outcome::Refused),
         (200, ["accepted", email, purpose]) => Ok(Outcome::Accepted((
             EMAILS.iter().position(|known| known == email).unwrap(),
             PURPOSES.iter().position(|known| known == purpose).unwrap(),
@@ -430,6 +463,33 @@ pub async fn play(app: &Application, codes: &EmailCodes, steps: &[Step]) -> Resu
                 opened_link(&mut model, link.unwrap_or("e".repeat(43))).await?
             }
             Step::UnknownLink => opened_link(&mut model, "0".repeat(43)).await?,
+            Step::ShowLink(slot, older) => {
+                let link = model.inboxes.get(slot).and_then(|inbox| {
+                    if *older {
+                        inbox.older_links.last().cloned()
+                    } else {
+                        inbox.newest.as_ref()?.link.clone()
+                    }
+                });
+                let link = link.unwrap_or("c".repeat(43));
+                let response = app.request(Method::GET, LINK_ROUTE.replace("{token}", &link)).await;
+                let body = response.text();
+                let actual = match body.split(' ').collect::<Vec<_>>().as_slice() {
+                    [CONFIRM_PAGE] if response.status() == 200 => Outcome::Showed(None),
+                    [CONFIRM_PAGE, email] if response.status() == 200 => {
+                        Outcome::Showed(EMAILS.iter().position(|known| known == email))
+                    }
+                    _ => {
+                        return Err(format!(
+                            "step {index}: the link page answered {}: {body}",
+                            response.status()
+                        ));
+                    }
+                };
+
+                // The model is left alone: showing the page must not use up the link or the code.
+                (model.show_link(now, &link), actual)
+            }
             Step::LinkByOtherMethod(slot, method) => {
                 let link = model
                     .inboxes

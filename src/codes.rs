@@ -312,6 +312,27 @@ impl EmailCodes {
         })
     }
 
+    /// The address an unused, unexpired link was sent to, without using it up. `None` for any
+    /// other token.
+    ///
+    /// For the page the email links to, as in "Sign in as ada@example.com?".
+    pub async fn link_email(&self, token: &str) -> laravel::Result<Option<Email>> {
+        let Some(token) = LinkToken::from_input(token) else {
+            return Ok(None);
+        };
+        let link_hash = self.hasher.link(&token);
+        let now = laravel::now().timestamp().as_second();
+
+        let open: Option<Row> = db::table(TABLE)
+            .filter(col("link_hash").eq(link_hash.as_str()) & col("expires_at").gt(now))
+            .first()
+            .await?;
+
+        open.map(|row| Email::parse(&row.email))
+            .transpose()
+            .map_err(|_| laravel::abort_with(500, format!("{TABLE} holds an unusable email")))
+    }
+
     /// Deletes challenges that have expired, and returns how many.
     pub async fn purge(&self) -> laravel::Result<u64> {
         let now = laravel::now().timestamp().as_second();
