@@ -22,12 +22,12 @@ const PARAMETER: &str = "{token}";
 /// [`LinkRoutes::post_link`], which registers a `POST` and nothing else.
 ///
 /// ```
-/// use email_code_for_laravel::{EmailCodes, LinkRoutes, SubmittedLink};
+/// use email_code_for_laravel::{EmailCodes, LinkRoutes, Purpose, SubmittedLink};
 /// use laravel::container::Inject;
 /// use laravel::routing::Router;
 ///
 /// async fn store(link: SubmittedLink, codes: Inject<EmailCodes>) -> laravel::Result<&'static str> {
-///     Ok(if codes.verify_link(&link).await?.is_accepted() { "Signed in" } else { "Try again" })
+///     Ok(if codes.verify_link(&link, &Purpose::sign_in()).await?.is_accepted() { "Signed in" } else { "Try again" })
 /// }
 ///
 /// pub fn routes(route: &mut Router) {
@@ -38,12 +38,12 @@ const PARAMETER: &str = "{token}";
 /// Registering the same handler for a `GET` doesn't compile:
 ///
 /// ```compile_fail,E0277
-/// use email_code_for_laravel::{EmailCodes, SubmittedLink};
+/// use email_code_for_laravel::{EmailCodes, Purpose, SubmittedLink};
 /// use laravel::container::Inject;
 /// use laravel::routing::Router;
 ///
 /// async fn store(link: SubmittedLink, codes: Inject<EmailCodes>) -> laravel::Result<&'static str> {
-///     Ok(if codes.verify_link(&link).await?.is_accepted() { "Signed in" } else { "Try again" })
+///     Ok(if codes.verify_link(&link, &Purpose::sign_in()).await?.is_accepted() { "Signed in" } else { "Try again" })
 /// }
 ///
 /// pub fn routes(route: &mut Router) {

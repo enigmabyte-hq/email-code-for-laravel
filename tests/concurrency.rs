@@ -106,7 +106,7 @@ async fn racing_requests_get_no_extra_guesses_and_one_redemption() {
             let email = Email::parse(&format!("same-link-{round}@example.test")).unwrap();
             let challenge = sent(&codes, &email).await;
             let link = SubmittedLink::deliberate(challenge.link.as_ref().unwrap().expose());
-            let verdicts = all((0..RACERS).map(|_| codes.verify_link(&link))).await;
+            let verdicts = all((0..RACERS).map(|_| codes.verify_link(&link, &sign_in))).await;
             let accepted = verdicts
                 .iter()
                 .filter(|verdict| verdict.as_ref().unwrap().is_accepted())

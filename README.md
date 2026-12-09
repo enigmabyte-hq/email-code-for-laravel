@@ -139,7 +139,7 @@ Two rules matter for links:
 1. **The `GET` must do nothing.** Mail scanners and browsers open links on their own. Make the linked page show a "Sign in" button that submits a form to the same address, and redeem the link in that `POST`, behind CSRF protection:
 
    ```rust
-   use email_code_for_laravel::{EmailCodes, LinkRoutes, Rejection, SubmittedLink, Verdict};
+   use email_code_for_laravel::{EmailCodes, LinkRoutes, Purpose, Rejection, SubmittedLink, Verdict};
 
    pub fn routes(route: &mut Router) {
        route.get("/login/link/{token}", show);        // the page with the button
@@ -147,7 +147,7 @@ Two rules matter for links:
    }
 
    pub async fn store(link: SubmittedLink, codes: Inject<EmailCodes>) -> laravel::Result<Redirect> {
-       match codes.verify_link(&link).await? {
+       match codes.verify_link(&link, &Purpose::sign_in()).await? {
            Verdict::Accepted { email, .. } => Ok(Redirect::to("/dashboard")),
            Verdict::Rejected(_) => Err(laravel::abort_with(422, Rejection::MESSAGE)),
        }
@@ -156,12 +156,12 @@ Two rules matter for links:
 
    `verify_link` takes a `SubmittedLink`, and a handler is only given one as its first argument on a route registered with `post_link`, which registers a `POST` and nothing else. Passing the same handler to `route.get` is a compile error, because `SubmittedLink` can't be read from a request anywhere else. The handler's other arguments are the usual ones.
 
-   Let the `GET` page name the address the link was sent to, with `codes.link_email(&token)`, which looks the link up without using it:
+   Let the `GET` page name the address the link was sent to, with `codes.link_email(&token, &purpose)`, which looks the link up without using it:
 
    ```rust
    pub async fn show(Params(mut parameters): Params<BTreeMap<String, String>>, codes: Inject<EmailCodes>) -> laravel::Result<Html> {
        let token = parameters.remove("token").unwrap_or_default();
-       let email = codes.link_email(&token).await?; // None once it is used, replaced or expired
+       let email = codes.link_email(&token, &Purpose::sign_in()).await?; // None once it is used, replaced or expired
        // Render "Sign in as {email}?" with the button, or "This link has expired" when it is None.
    }
    ```

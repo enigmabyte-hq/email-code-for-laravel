@@ -169,7 +169,7 @@ async fn links_return_the_exact_address_and_purpose_on_every_database() {
 
             let link = challenge.link.expect("links are on");
             let verdict = codes
-                .verify_link(&SubmittedLink::deliberate(link.expose()))
+                .verify_link(&SubmittedLink::deliberate(link.expose()), &purpose)
                 .await
                 .unwrap();
             assert_eq!(verdict, Verdict::Accepted { email, purpose });

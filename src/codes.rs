@@ -84,7 +84,6 @@ impl Verdict {
 struct Row {
     id: i64,
     email: String,
-    purpose: String,
     code_hash: Option<String>,
     attempts: i64,
     expires_at: i64,
@@ -102,6 +101,16 @@ async fn claim(rows: impl db::IntoCondition) -> laravel::Result<()> {
         .await?;
 
     Ok(())
+}
+
+/// The challenge whose link has this hash, while the link is open for this purpose.
+fn open_link(link_hash: &str, purpose: &Purpose, now: i64) -> db::Condition {
+    col("link_hash").eq(link_hash) & col("purpose").eq(purpose.as_str()) & col("expires_at").gt(now)
+}
+
+/// An address read back from the table, which only ever holds parsed ones.
+fn stored_email(email: &str) -> laravel::Result<Email> {
+    Email::parse(email).map_err(|_| laravel::abort_with(500, format!("{TABLE} holds an unusable email")))
 }
 
 /// Issues and redeems challenges in the application's database, on the application's clock.
@@ -265,13 +274,15 @@ impl EmailCodes {
         })
     }
 
-    /// Redeems a magic-link token. The verdict names the address and purpose the link was sent for.
+    /// Redeems a magic-link token sent for `purpose`. A link sent for another purpose is rejected
+    /// as [`Rejection::Wrong`] and stays usable where it belongs. The verdict names the address the
+    /// link was sent to.
     ///
     /// It takes a [`SubmittedLink`], which a handler is only given on a route registered with
     /// [`LinkRoutes::post_link`](crate::LinkRoutes::post_link). The `GET` the email links to must
     /// not redeem anything: mail scanners and browsers follow links on their own and would spend
     /// it.
-    pub async fn verify_link(&self, link: &SubmittedLink) -> laravel::Result<Verdict> {
+    pub async fn verify_link(&self, link: &SubmittedLink, purpose: &Purpose) -> laravel::Result<Verdict> {
         let Some(token) = LinkToken::from_input(link.token()) else {
             return Ok(Verdict::Rejected(Rejection::Wrong));
         };
@@ -281,7 +292,7 @@ impl EmailCodes {
         let redeemed = db::transaction_with_attempts(self.config.transaction_attempts, async |_| {
             claim(col("link_hash").eq(link_hash.as_str())).await?;
             let open: Option<Row> = db::table(TABLE)
-                .filter(col("link_hash").eq(link_hash.as_str()) & col("expires_at").gt(now))
+                .filter(open_link(&link_hash, purpose, now))
                 .lock_for_update()
                 .first()
                 .await?;
@@ -297,26 +308,25 @@ impl EmailCodes {
                     .await?;
             }
 
-            Ok(Some((row.email, row.purpose)))
+            Ok(Some(row.email))
         })
         .await?;
 
-        let Some((email, purpose)) = redeemed else {
+        let Some(email) = redeemed else {
             return Ok(Verdict::Rejected(Rejection::Wrong));
         };
-        let stored = |what| laravel::abort_with(500, format!("{TABLE} holds an unusable {what}"));
 
         Ok(Verdict::Accepted {
-            email: Email::parse(&email).map_err(|_| stored("email"))?,
-            purpose: Purpose::new(&purpose).map_err(|_| stored("purpose"))?,
+            email: stored_email(&email)?,
+            purpose: purpose.clone(),
         })
     }
 
-    /// The address an unused, unexpired link was sent to, without using it up. `None` for any
-    /// other token.
+    /// The address an unused, unexpired link for `purpose` was sent to, without using it up.
+    /// `None` for any other token.
     ///
     /// For the page the email links to, as in "Sign in as ada@example.com?".
-    pub async fn link_email(&self, token: &str) -> laravel::Result<Option<Email>> {
+    pub async fn link_email(&self, token: &str, purpose: &Purpose) -> laravel::Result<Option<Email>> {
         let Some(token) = LinkToken::from_input(token) else {
             return Ok(None);
         };
@@ -324,13 +334,11 @@ impl EmailCodes {
         let now = laravel::now().timestamp().as_second();
 
         let open: Option<Row> = db::table(TABLE)
-            .filter(col("link_hash").eq(link_hash.as_str()) & col("expires_at").gt(now))
+            .filter(open_link(&link_hash, purpose, now))
             .first()
             .await?;
 
-        open.map(|row| Email::parse(&row.email))
-            .transpose()
-            .map_err(|_| laravel::abort_with(500, format!("{TABLE} holds an unusable email")))
+        open.map(|row| stored_email(&row.email)).transpose()
     }
 
     /// Deletes challenges that have expired, and returns how many.

@@ -208,7 +208,9 @@ async fn a_link_signs_in_once_and_closes_the_code() -> laravel::Result<()> {
         let challenge = send(&codes, &ada()).await;
         let link = challenge.link.expect("links are on");
 
-        let verdict = codes.verify_link(&SubmittedLink::deliberate(link.expose())).await?;
+        let verdict = codes
+            .verify_link(&SubmittedLink::deliberate(link.expose()), &Purpose::sign_in())
+            .await?;
         assert_eq!(
             verdict,
             Verdict::Accepted {
@@ -218,7 +220,9 @@ async fn a_link_signs_in_once_and_closes_the_code() -> laravel::Result<()> {
         );
 
         assert_eq!(
-            codes.verify_link(&SubmittedLink::deliberate(link.expose())).await?,
+            codes
+                .verify_link(&SubmittedLink::deliberate(link.expose()), &Purpose::sign_in())
+                .await?,
             rejected(Rejection::Wrong)
         );
         assert_eq!(
@@ -246,7 +250,7 @@ async fn the_code_and_link_can_each_work_once() -> laravel::Result<()> {
 
         assert!(
             codes
-                .verify_link(&SubmittedLink::deliberate(link.expose()))
+                .verify_link(&SubmittedLink::deliberate(link.expose()), &Purpose::sign_in())
                 .await?
                 .is_accepted()
         );
@@ -258,7 +262,7 @@ async fn the_code_and_link_can_each_work_once() -> laravel::Result<()> {
         );
         assert!(
             !codes
-                .verify_link(&SubmittedLink::deliberate(link.expose()))
+                .verify_link(&SubmittedLink::deliberate(link.expose()), &Purpose::sign_in())
                 .await?
                 .is_accepted()
         );
@@ -292,7 +296,9 @@ async fn a_new_email_closes_a_link_whose_code_was_already_used() -> laravel::Res
         send(&codes, &ada()).await;
 
         assert_eq!(
-            codes.verify_link(&SubmittedLink::deliberate(link.expose())).await?,
+            codes
+                .verify_link(&SubmittedLink::deliberate(link.expose()), &Purpose::sign_in())
+                .await?,
             rejected(Rejection::Wrong)
         );
 

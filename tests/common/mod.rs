@@ -61,7 +61,7 @@ pub fn configure() -> ApplicationBuilder {
         .refresh_database()
 }
 
-const LINK_ROUTE: &str = "/model/link/{token}";
+const LINK_ROUTE: &str = "/model/link/{purpose}/{token}";
 const CONFIRM_PAGE: &str = "confirm";
 
 /// The service under the settings the model is playing, for the link route to redeem with.
@@ -76,18 +76,24 @@ async fn show_link(
 ) -> laravel::Result<String> {
     let codes = playing.0.lock().unwrap().clone().expect("a model is playing");
     let token = parameters.remove("token").unwrap_or_default();
+    let purpose = Purpose::new(&parameters.remove("purpose").unwrap_or_default()).unwrap();
 
-    Ok(match codes.link_email(&token).await? {
+    Ok(match codes.link_email(&token, &purpose).await? {
         Some(email) => format!("{CONFIRM_PAGE} {}", email.as_str()),
         None => CONFIRM_PAGE.to_owned(),
     })
 }
 
 /// Redeems a link as an application's handler would, and answers with the verdict as text.
-async fn redeem_link(link: SubmittedLink, playing: Inject<Playing>) -> laravel::Result<String> {
+async fn redeem_link(
+    link: SubmittedLink,
+    Params(mut parameters): Params<BTreeMap<String, String>>,
+    playing: Inject<Playing>,
+) -> laravel::Result<String> {
     let codes = playing.0.lock().unwrap().clone().expect("a model is playing");
+    let purpose = Purpose::new(&parameters.remove("purpose").unwrap_or_default()).unwrap();
 
-    Ok(match codes.verify_link(&link).await? {
+    Ok(match codes.verify_link(&link, &purpose).await? {
         Verdict::Accepted { email, purpose } => format!("accepted {} {}", email.as_str(), purpose.as_str()),
         Verdict::Rejected(reason) => format!("rejected {reason:?}"),
     })
@@ -139,9 +145,16 @@ pub enum Step {
     OlderLink(Slot),
     /// Open a link that was never issued.
     UnknownLink,
+    /// Open the newest email's link on the route for the other purpose.
+    LinkForOtherPurpose(Slot),
     /// Load the page the newest email's link opens, which names the address without using the
-    /// link up. The flag picks the link from an earlier email instead.
-    ShowLink(Slot, bool),
+    /// link up. `older` picks the link from an earlier email, and `elsewhere` loads it on the
+    /// route for the other purpose.
+    ShowLink {
+        slot: Slot,
+        older: bool,
+        elsewhere: bool,
+    },
     /// Ask for the newest email's link with a method other than `POST`, as a mail scanner, a
     /// link preview or a mistaken client would. The second number picks the method.
     LinkByOtherMethod(Slot, usize),
@@ -164,7 +177,8 @@ pub fn steps() -> impl Strategy<Value = Vec<Step>> {
         2 => slot().prop_map(Step::RightLink),
         1 => slot().prop_map(Step::OlderLink),
         1 => Just(Step::UnknownLink),
-        2 => (slot(), any::<bool>()).prop_map(|(slot, older)| Step::ShowLink(slot, older)),
+        2 => (slot(), any::<bool>(), any::<bool>()).prop_map(|(slot, older, elsewhere)| Step::ShowLink { slot, older, elsewhere }),
+        1 => slot().prop_map(Step::LinkForOtherPurpose),
         3 => (slot(), 0..OTHER_METHODS.len()).prop_map(|(slot, method)| Step::LinkByOtherMethod(slot, method)),
         4 => (1_i64..=400).prop_map(Step::Wait),
         1 => Just(Step::Purge),
@@ -284,12 +298,14 @@ impl Model {
         Outcome::Rejected(Rejection::Wrong)
     }
 
-    fn open_link(&mut self, now: i64, link: &str) -> Outcome {
+    /// Opens a link on the route for `purpose`. A link only works on its own purpose's route.
+    fn open_link(&mut self, now: i64, link: &str, purpose: usize) -> Outcome {
         let once = !self.settings.each_secret_once;
 
         for (&slot, inbox) in &mut self.inboxes {
             let Some(newest) = inbox.newest.as_mut() else { continue };
-            if newest.link.as_deref() == Some(link) && newest.link_open && newest.expires_at > now {
+            if slot.1 == purpose && newest.link.as_deref() == Some(link) && newest.link_open && newest.expires_at > now
+            {
                 newest.link_open = false;
                 newest.code_open &= !once;
                 return Outcome::Accepted(slot);
@@ -300,11 +316,12 @@ impl Model {
     }
 
     /// The address an open link was sent to. Nothing changes.
-    fn show_link(&self, now: i64, link: &str) -> Outcome {
-        let open = self.inboxes.iter().find(|(_, inbox)| {
-            inbox.newest.as_ref().is_some_and(|newest| {
-                newest.link.as_deref() == Some(link) && newest.link_open && newest.expires_at > now
-            })
+    fn show_link(&self, now: i64, link: &str, purpose: usize) -> Outcome {
+        let open = self.inboxes.iter().find(|(slot, inbox)| {
+            slot.1 == purpose
+                && inbox.newest.as_ref().is_some_and(|newest| {
+                    newest.link.as_deref() == Some(link) && newest.link_open && newest.expires_at > now
+                })
         });
 
         Outcome::Showed(open.map(|(slot, _)| slot.0))
@@ -398,15 +415,20 @@ pub async fn play(app: &Application, codes: &EmailCodes, steps: &[Step]) -> Resu
 
             Ok::<_, String>((model.type_code(slot, now, &typed), actual))
         };
-        let requested = async |method: Method, token: &str| {
-            let response = app.request(method, LINK_ROUTE.replace("{token}", token)).await;
+        let link_uri = |purpose: usize, token: &str| {
+            LINK_ROUTE
+                .replace("{purpose}", PURPOSES[purpose])
+                .replace("{token}", token)
+        };
+        let requested = async |method: Method, purpose: usize, token: &str| {
+            let response = app.request(method, link_uri(purpose, token)).await;
 
             answered(response.status().as_u16(), &response.text())
         };
-        let opened_link = async |model: &mut Model, token: String| {
-            let actual = requested(Method::POST, &token).await?;
+        let opened_link = async |model: &mut Model, purpose: usize, token: String| {
+            let actual = requested(Method::POST, purpose, &token).await?;
 
-            Ok::<_, String>((model.open_link(now, &token), actual))
+            Ok::<_, String>((model.open_link(now, &token, purpose), actual))
         };
 
         let (expected, actual) = match step {
@@ -453,17 +475,24 @@ pub async fn play(app: &Application, codes: &EmailCodes, steps: &[Step]) -> Resu
                     .inboxes
                     .get(slot)
                     .and_then(|inbox| inbox.newest.as_ref()?.link.clone());
-                opened_link(&mut model, link.unwrap_or("f".repeat(43))).await?
+                opened_link(&mut model, slot.1, link.unwrap_or("f".repeat(43))).await?
             }
             Step::OlderLink(slot) => {
                 let link = model
                     .inboxes
                     .get(slot)
                     .and_then(|inbox| inbox.older_links.last().cloned());
-                opened_link(&mut model, link.unwrap_or("e".repeat(43))).await?
+                opened_link(&mut model, slot.1, link.unwrap_or("e".repeat(43))).await?
             }
-            Step::UnknownLink => opened_link(&mut model, "0".repeat(43)).await?,
-            Step::ShowLink(slot, older) => {
+            Step::UnknownLink => opened_link(&mut model, 0, "0".repeat(43)).await?,
+            Step::LinkForOtherPurpose(slot) => {
+                let link = model
+                    .inboxes
+                    .get(slot)
+                    .and_then(|inbox| inbox.newest.as_ref()?.link.clone());
+                opened_link(&mut model, 1 - slot.1, link.unwrap_or("b".repeat(43))).await?
+            }
+            Step::ShowLink { slot, older, elsewhere } => {
                 let link = model.inboxes.get(slot).and_then(|inbox| {
                     if *older {
                         inbox.older_links.last().cloned()
@@ -472,7 +501,8 @@ pub async fn play(app: &Application, codes: &EmailCodes, steps: &[Step]) -> Resu
                     }
                 });
                 let link = link.unwrap_or("c".repeat(43));
-                let response = app.request(Method::GET, LINK_ROUTE.replace("{token}", &link)).await;
+                let purpose = if *elsewhere { 1 - slot.1 } else { slot.1 };
+                let response = app.request(Method::GET, link_uri(purpose, &link)).await;
                 let body = response.text();
                 let actual = match body.split(' ').collect::<Vec<_>>().as_slice() {
                     [CONFIRM_PAGE] if response.status() == 200 => Outcome::Showed(None),
@@ -488,14 +518,14 @@ pub async fn play(app: &Application, codes: &EmailCodes, steps: &[Step]) -> Resu
                 };
 
                 // The model is left alone: showing the page must not use up the link or the code.
-                (model.show_link(now, &link), actual)
+                (model.show_link(now, &link, purpose), actual)
             }
             Step::LinkByOtherMethod(slot, method) => {
                 let link = model
                     .inboxes
                     .get(slot)
                     .and_then(|inbox| inbox.newest.as_ref()?.link.clone());
-                let actual = requested(OTHER_METHODS[*method].clone(), &link.unwrap_or("d".repeat(43))).await?;
+                let actual = requested(OTHER_METHODS[*method].clone(), slot.1, &link.unwrap_or("d".repeat(43))).await?;
 
                 // The model is left alone: a refused request must not use up the link or the code.
                 (Outcome::Refused, actual)
