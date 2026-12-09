@@ -1,21 +1,24 @@
-//! A magic link through real requests: only a `POST` reaches `verify_link`.
+//! A magic link through real requests: only the `POST` that `post_link` registers reaches
+//! `verify_link`.
 //!
 //! Runs on SQLite unless `DATABASE_URL` names another database, as CI does for PostgreSQL, MySQL
 //! and MariaDB.
 
 mod common;
 
-use email_code_for_laravel::{Email, EmailCodes, Issue, LinkToken, Purpose, SubmittedLink};
+use email_code_for_laravel::{Email, EmailCodes, Issue, LinkRoutes, LinkToken, Purpose, SubmittedLink};
 use laravel::axum::http::Method;
 use laravel::container::Inject;
 use laravel::db;
 use laravel::foundation::ApplicationBuilder;
+use laravel::prelude::*;
+use laravel::routing::Params;
 use laravel::testing::prelude::*;
 use proptest::prelude::*;
 use proptest::strategy::{Strategy, ValueTree};
 use proptest::test_runner::{Config, TestRunner};
 
-async fn redeem(codes: Inject<EmailCodes>, link: SubmittedLink) -> laravel::Result<&'static str> {
+async fn redeem(link: SubmittedLink, codes: Inject<EmailCodes>) -> laravel::Result<&'static str> {
     Ok(if codes.verify_link(&link).await?.is_accepted() {
         "accepted"
     } else {
@@ -23,22 +26,48 @@ async fn redeem(codes: Inject<EmailCodes>, link: SubmittedLink) -> laravel::Resu
     })
 }
 
-/// An application whose routes all hand the link to `verify_link`, including ones registered for
-/// the wrong methods, as a mistaken application would.
+/// A handler that takes nothing but the link.
+async fn redeem_alone(link: SubmittedLink) -> laravel::Result<&'static str> {
+    let codes = laravel::resolve::<EmailCodes>().await?;
+
+    Ok(if codes.verify_link(&link).await?.is_accepted() {
+        "accepted"
+    } else {
+        "rejected"
+    })
+}
+
+/// A handler with more arguments, ending in one that reads the request's body.
+async fn redeem_for_team(
+    link: SubmittedLink,
+    Params((team, _)): Params<(u32, String)>,
+    codes: Inject<EmailCodes>,
+    request: Request,
+) -> laravel::Result<String> {
+    let verdict = redeem(link, codes).await?;
+
+    Ok(format!("{verdict} for team {team} by {}", request.method()))
+}
+
+fn with_links() -> ApplicationBuilder {
+    common::configure().with_envs([
+        ("EMAIL_CODE_LINKS", "true"),
+        ("EMAIL_CODE_SEND_COOLDOWN", "0"),
+        ("EMAIL_CODE_SENDS_PER_HOUR", "0"),
+    ])
+}
+
+/// An application that redeems links the way the README shows: the emailed address answers a
+/// `GET` with a page, and the page's button posts to the same address.
 fn configure() -> ApplicationBuilder {
-    common::configure()
-        .with_envs([
-            ("EMAIL_CODE_LINKS", "true"),
-            ("EMAIL_CODE_SEND_COOLDOWN", "0"),
-            ("EMAIL_CODE_SENDS_PER_HOUR", "0"),
-        ])
-        .with_routing(|routing, _| {
-            routing.web(|route| {
-                route.any("/login/link/{token}", redeem);
-                route.post("/teams/{team}/link/{token}", redeem);
-                route.post("/login/link", redeem);
-            });
-        })
+    with_links().with_routing(|routing, _| {
+        routing.web(|route| {
+            route.get("/login/link/{token}", async || "press the button");
+            route.post_link("/login/link/{token}", redeem);
+            route.post_link("/alone/{token}", redeem_alone);
+            route.post_link("/teams/{team}/link/{token}", redeem_for_team);
+        });
+    })
 }
 
 async fn sent_link(app: &Application) -> LinkToken {
@@ -73,8 +102,9 @@ fn methods() -> impl Strategy<Value = Vec<Method>> {
     prop::collection::vec(method, 1..12)
 }
 
-/// Whatever requests arrive for a link's URL, in whatever order, the first `POST` redeems it and
-/// nothing else does: every other method is refused with a `405` and leaves the link open.
+/// Whatever requests arrive for a link's address, in whatever order, the first `POST` redeems it
+/// and nothing else does: a `GET` gets the page, other methods are refused or answered by the
+/// framework, and all of them leave the link open.
 #[laravel::test]
 async fn only_the_first_post_redeems_a_link() {
     let app = configure().create();
@@ -98,7 +128,14 @@ async fn only_the_first_post_redeems_a_link() {
                     assert_eq!(response.text(), if open { "accepted" } else { "rejected" }, "{at}");
                     open = false;
                 } else {
-                    assert_eq!(response.status().as_u16(), 405, "{at}");
+                    // The page, the framework's own answer to `OPTIONS`, or a refusal: never
+                    // the handler's verdict.
+                    let body = response.text();
+                    assert!([200, 405].contains(&response.status().as_u16()), "{at}");
+                    assert!(
+                        ["press the button", ""].contains(&body.as_str()) || response.status() == 405,
+                        "{at}: {body}"
+                    );
                 }
 
                 assert_eq!(open_links().await, i64::from(open), "{at}");
@@ -109,30 +146,35 @@ async fn only_the_first_post_redeems_a_link() {
 }
 
 #[laravel::test]
-async fn the_token_is_found_among_other_route_parameters() {
+async fn a_link_handler_takes_the_same_arguments_as_any_handler() {
     let app = configure().create();
 
     app.scope(async || {
         let link = sent_link(&app).await;
         let response = app.post(format!("/teams/7/link/{}", link.expose())).await;
+        response.assert_ok();
+        assert_eq!(response.text(), "accepted for team 7 by POST");
 
+        let link = sent_link(&app).await;
+        let response = app.post(format!("/alone/{}", link.expose())).await;
         response.assert_ok();
         assert_eq!(response.text(), "accepted");
     })
     .await;
 }
 
-#[laravel::test]
-async fn a_route_without_a_token_parameter_is_an_error_not_a_sign_in() {
-    let app = configure().create();
-
-    app.scope(async || {
-        sent_link(&app).await;
-
-        app.post("/login/link").await.assert_status(500);
-        assert_eq!(open_links().await, 1);
-    })
-    .await;
+/// A link route that names no token is a mistake in the application, and it is found when the
+/// application starts, before any request.
+#[test]
+#[should_panic(expected = "a link route needs a `{token}` parameter, and `/login/link` has none")]
+fn a_link_route_without_a_token_parameter_stops_the_application_from_starting() {
+    with_links()
+        .with_routing(|routing, _| {
+            routing.web(|route| {
+                route.post_link("/login/link", redeem);
+            });
+        })
+        .create();
 }
 
 #[laravel::test]

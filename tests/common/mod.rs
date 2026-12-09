@@ -11,7 +11,8 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use email_code_for_laravel::{
-    Email, EmailCodeConfig, EmailCodeServiceProvider, EmailCodes, Issue, Purpose, Rejection, SubmittedLink, Verdict,
+    Email, EmailCodeConfig, EmailCodeServiceProvider, EmailCodes, Issue, LinkRoutes, Purpose, Rejection, SubmittedLink,
+    Verdict,
 };
 use laravel::axum::http::Method;
 use laravel::container::Inject;
@@ -50,22 +51,24 @@ pub fn configure() -> ApplicationBuilder {
         })
         .with_routing(|routing, _| {
             routing.web(|route| {
-                // Registered for every method, as a mistaken application might, so that the
-                // model can ask for a link the way a mail scanner or a link preview would.
-                route.any(LINK_ROUTE, redeem_link);
+                // As an application would: the emailed link opens a page that redeems nothing,
+                // and the page's button posts to the same address.
+                route.get(LINK_ROUTE, async || CONFIRM_PAGE);
+                route.post_link(LINK_ROUTE, redeem_link);
             });
         })
         .refresh_database()
 }
 
 const LINK_ROUTE: &str = "/model/link/{token}";
+const CONFIRM_PAGE: &str = "confirm";
 
 /// The service under the settings the model is playing, for the link route to redeem with.
 #[derive(Default)]
 pub struct Playing(Mutex<Option<EmailCodes>>);
 
 /// Redeems a link as an application's handler would, and answers with the verdict as text.
-async fn redeem_link(playing: Inject<Playing>, link: SubmittedLink) -> laravel::Result<String> {
+async fn redeem_link(link: SubmittedLink, playing: Inject<Playing>) -> laravel::Result<String> {
     let codes = playing.0.lock().unwrap().clone().expect("a model is playing");
 
     Ok(match codes.verify_link(&link).await? {
@@ -177,7 +180,8 @@ enum Outcome {
     Rejected(Rejection),
     Purged(u64),
     Waited,
-    /// The request was turned away before anything looked at the link.
+    /// The request never reached the code that redeems links: it was turned away, or it got
+    /// the page with the button.
     Refused,
 }
 
@@ -320,7 +324,7 @@ fn answered(status: u16, body: &str) -> Result<Outcome, String> {
     let words: Vec<&str> = body.split(' ').collect();
 
     match (status, words.as_slice()) {
-        (405, _) => Ok(Outcome::Refused),
+        (405, _) | (200, [CONFIRM_PAGE | ""]) => Ok(Outcome::Refused),
         (200, ["accepted", email, purpose]) => Ok(Outcome::Accepted((
             EMAILS.iter().position(|known| known == email).unwrap(),
             PURPOSES.iter().position(|known| known == purpose).unwrap(),

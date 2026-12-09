@@ -267,9 +267,10 @@ impl EmailCodes {
 
     /// Redeems a magic-link token. The verdict names the address and purpose the link was sent for.
     ///
-    /// It takes a [`SubmittedLink`], which a handler can only receive in a `POST`. The `GET` the
-    /// email links to must not redeem anything: mail scanners and browsers follow links on their
-    /// own and would spend it.
+    /// It takes a [`SubmittedLink`], which a handler is only given on a route registered with
+    /// [`LinkRoutes::post_link`](crate::LinkRoutes::post_link). The `GET` the email links to must
+    /// not redeem anything: mail scanners and browsers follow links on their own and would spend
+    /// it.
     pub async fn verify_link(&self, link: &SubmittedLink) -> laravel::Result<Verdict> {
         let Some(token) = LinkToken::from_input(link.token()) else {
             return Ok(Verdict::Rejected(Rejection::Wrong));
