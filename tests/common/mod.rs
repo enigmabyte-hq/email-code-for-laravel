@@ -202,21 +202,28 @@ pub fn steps() -> impl Strategy<Value = Vec<Step>> {
 pub fn settings() -> impl Strategy<Value = EmailCodeConfig> {
     let wrong_codes_per_day = prop_oneof![1 => Just(0_u32), 4 => 2_u32..=12];
 
-    (2_u32..=4, 60_u32..=600, any::<bool>(), any::<bool>(), wrong_codes_per_day).prop_map(
-        |(max_attempts, ttl, links, each_secret_once, wrong_codes_per_day)| EmailCodeConfig {
-            code_length: 6,
-            alphabet: email_code_for_laravel::DEFAULT_ALPHABET.to_owned(),
-            ttl,
-            max_attempts,
-            links,
-            each_secret_once,
-            send_cooldown: 0,
-            sends_per_hour: if wrong_codes_per_day == 0 { 1_000 } else { 0 },
-            wrong_codes_per_day,
-            transaction_attempts: 5,
-            prune: true,
-        },
+    (
+        2_u32..=4,
+        60_u32..=600,
+        any::<bool>(),
+        any::<bool>(),
+        wrong_codes_per_day,
     )
+        .prop_map(
+            |(max_attempts, ttl, links, each_secret_once, wrong_codes_per_day)| EmailCodeConfig {
+                code_length: 6,
+                alphabet: email_code_for_laravel::DEFAULT_ALPHABET.to_owned(),
+                ttl,
+                max_attempts,
+                links,
+                each_secret_once,
+                send_cooldown: 0,
+                sends_per_hour: if wrong_codes_per_day == 0 { 1_000 } else { 0 },
+                wrong_codes_per_day,
+                transaction_attempts: 5,
+                prune: true,
+            },
+        )
 }
 
 /// What a step did, in terms the model and the service can be compared on.
