@@ -86,6 +86,7 @@ struct Row {
     email: String,
     code_hash: Option<String>,
     attempts: i64,
+    max_attempts: Option<i64>,
     expires_at: i64,
 }
 
@@ -183,6 +184,7 @@ impl EmailCodes {
                     code_hash: code_hash.as_str(),
                     link_hash: link_hash.as_deref(),
                     attempts: 0_i64,
+                    max_attempts: i64::from(self.config.max_attempts),
                     expires_at: expires_at,
                 })
                 .await?;
@@ -205,7 +207,6 @@ impl EmailCodes {
     /// time and can't get more tries than allowed, and a code can't be redeemed twice.
     pub async fn verify_code(&self, email: &Email, purpose: &Purpose, input: &str) -> laravel::Result<Verdict> {
         let now = laravel::now().timestamp().as_second();
-        let max_attempts = i64::from(self.config.max_attempts);
         let typed = Code::from_input(input, &self.config);
         // Rows are found by a keyed hash of the address and purpose, never by the address itself,
         // so a database that compares text loosely can't mix up two addresses.
@@ -223,6 +224,8 @@ impl EmailCodes {
             let Some(row) = newest else {
                 return Ok(Some(Rejection::NoChallenge));
             };
+            // The limit of the settings that issued the challenge, not of the service checking it.
+            let max_attempts = row.max_attempts.unwrap_or(i64::from(self.config.max_attempts));
             if row.attempts >= max_attempts {
                 return Ok(Some(Rejection::LockedOut));
             }

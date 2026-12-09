@@ -126,10 +126,15 @@ type Slot = (usize, usize);
 #[derive(Clone, Debug)]
 pub enum Step {
     Issue(Slot),
+    /// Send from a second service whose settings allow more wrong codes, as an application that
+    /// uses `with_config` for one purpose might.
+    IssueElsewhere(Slot),
     /// Type the code from the newest email.
     RightCode(Slot),
     /// Type a code that differs from the newest email's in one character.
     WrongCode(Slot),
+    /// Type a wrong code into the second service. The challenge keeps the limit it was sent with.
+    WrongCodeElsewhere(Slot),
     /// Type something that isn't shaped like a code.
     Gibberish(Slot),
     /// Type the code from an earlier email.
@@ -169,8 +174,10 @@ fn slot() -> impl Strategy<Value = Slot> {
 pub fn steps() -> impl Strategy<Value = Vec<Step>> {
     let step = prop_oneof![
         4 => slot().prop_map(Step::Issue),
+        1 => slot().prop_map(Step::IssueElsewhere),
         3 => slot().prop_map(Step::RightCode),
         4 => slot().prop_map(Step::WrongCode),
+        2 => slot().prop_map(Step::WrongCodeElsewhere),
         1 => slot().prop_map(Step::Gibberish),
         1 => slot().prop_map(Step::OlderCode),
         1 => (slot(), slot()).prop_map(|(at, from)| Step::SomeoneElsesCode { at, from }),
@@ -228,6 +235,8 @@ struct Newest {
     link: Option<String>,
     expires_at: i64,
     attempts: u32,
+    /// Wrong codes allowed, from the settings of the service that sent it.
+    max_attempts: u32,
     code_open: bool,
     link_open: bool,
 }
@@ -248,7 +257,7 @@ struct Model {
 }
 
 impl Model {
-    fn sent(&mut self, slot: Slot, now: i64, code: String, link: Option<String>) {
+    fn sent(&mut self, slot: Slot, now: i64, code: String, link: Option<String>, max_attempts: u32) {
         let expires_at = now + i64::from(self.settings.ttl);
         let inbox = self.inboxes.entry(slot).or_default();
 
@@ -262,16 +271,18 @@ impl Model {
             link,
             expires_at,
             attempts: 0,
+            max_attempts,
             code_open: true,
             link_open: true,
         });
     }
 
     fn type_code(&mut self, slot: Slot, now: i64, typed: &str) -> Outcome {
-        let (max, once) = (self.settings.max_attempts, !self.settings.each_secret_once);
+        let once = !self.settings.each_secret_once;
         let Some(newest) = self.inboxes.get_mut(&slot).and_then(|inbox| inbox.newest.as_mut()) else {
             return Outcome::Rejected(Rejection::NoChallenge);
         };
+        let max = newest.max_attempts;
 
         if newest.attempts >= max {
             return Outcome::Rejected(Rejection::LockedOut);
@@ -406,15 +417,23 @@ pub async fn play(app: &Application, codes: &EmailCodes, steps: &[Step]) -> Resu
     let failed = |error: laravel::Error| format!("the service failed: {error:?}");
     let start = seconds_now();
     *app.resolve::<Playing>().await.0.lock().unwrap() = Some(codes.clone());
+    let elsewhere = codes
+        .with_config(EmailCodeConfig {
+            max_attempts: settings.max_attempts + 2,
+            ..settings.clone()
+        })
+        .map_err(|error| format!("the second service's settings were refused: {error}"))?;
 
     for (index, step) in steps.iter().enumerate() {
         let now = seconds_now();
-        let typed_code = async |model: &mut Model, slot: Slot, typed: String| {
+        let typed_code_into = async |by: &EmailCodes, model: &mut Model, slot: Slot, typed: String| {
             let (email, purpose) = address(slot);
-            let actual = verdict(codes.verify_code(&email, &purpose, &typed).await.map_err(failed)?);
+            let actual = verdict(by.verify_code(&email, &purpose, &typed).await.map_err(failed)?);
 
             Ok::<_, String>((model.type_code(slot, now, &typed), actual))
         };
+        let typed_code =
+            async |model: &mut Model, slot: Slot, typed: String| typed_code_into(codes, model, slot, typed).await;
         let link_uri = |purpose: usize, token: &str| {
             LINK_ROUTE
                 .replace("{purpose}", PURPOSES[purpose])
@@ -432,9 +451,14 @@ pub async fn play(app: &Application, codes: &EmailCodes, steps: &[Step]) -> Resu
         };
 
         let (expected, actual) = match step {
-            Step::Issue(slot) => {
+            Step::Issue(slot) | Step::IssueElsewhere(slot) => {
+                let by = if matches!(step, Step::Issue(_)) {
+                    codes
+                } else {
+                    &elsewhere
+                };
                 let (email, purpose) = address(*slot);
-                let Issue::Sent(challenge) = codes.issue(&email, &purpose).await.map_err(failed)? else {
+                let Issue::Sent(challenge) = by.issue(&email, &purpose).await.map_err(failed)? else {
                     return Err(format!("step {index}: throttled although the send limits are off"));
                 };
                 if challenge.link.is_some() != settings.links {
@@ -444,7 +468,13 @@ pub async fn play(app: &Application, codes: &EmailCodes, steps: &[Step]) -> Resu
                     return Err(format!("step {index}: the challenge expires at the wrong time"));
                 }
                 let link = challenge.link.as_ref().map(|link| link.expose().to_owned());
-                model.sent(*slot, now, challenge.code.expose().to_owned(), link);
+                model.sent(
+                    *slot,
+                    now,
+                    challenge.code.expose().to_owned(),
+                    link,
+                    by.config().max_attempts,
+                );
 
                 (Outcome::Sent, Outcome::Sent)
             }
@@ -457,6 +487,10 @@ pub async fn play(app: &Application, codes: &EmailCodes, steps: &[Step]) -> Resu
             Step::WrongCode(slot) => {
                 let typed = near_miss(model.newest_code(*slot).as_deref(), &settings);
                 typed_code(&mut model, *slot, typed).await?
+            }
+            Step::WrongCodeElsewhere(slot) => {
+                let typed = near_miss(model.newest_code(*slot).as_deref(), &settings);
+                typed_code_into(&elsewhere, &mut model, *slot, typed).await?
             }
             Step::Gibberish(slot) => typed_code(&mut model, *slot, "not a code!".to_owned()).await?,
             Step::OlderCode(slot) => {

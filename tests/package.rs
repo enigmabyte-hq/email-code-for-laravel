@@ -358,3 +358,31 @@ async fn the_purge_command_deletes_only_expired_challenges(app: Application) -> 
 
     Ok(())
 }
+
+/// A challenge sent before the release that records each challenge's limit has none, and keeps
+/// the limit of the service that checks it.
+#[laravel::test(app = create)]
+async fn a_challenge_from_before_its_limit_was_recorded_uses_the_service_limit(
+    app: Application,
+) -> laravel::Result<()> {
+    let codes = app.resolve::<EmailCodes>().await;
+    let challenge = send(&codes, &ada()).await;
+    db::query!("UPDATE email_code_challenges SET max_attempts = NULL")
+        .statement()
+        .await?;
+
+    for _ in 0..codes.config().max_attempts {
+        assert_eq!(
+            codes.verify_code(&ada(), &Purpose::sign_in(), "AAAAAA").await?,
+            rejected(Rejection::Wrong)
+        );
+    }
+    assert_eq!(
+        codes
+            .verify_code(&ada(), &Purpose::sign_in(), challenge.code.expose())
+            .await?,
+        rejected(Rejection::LockedOut)
+    );
+
+    Ok(())
+}
