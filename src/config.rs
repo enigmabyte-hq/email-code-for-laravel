@@ -42,6 +42,11 @@ pub struct EmailCodeConfig {
     /// Emails one address may be sent per hour. 0 turns the cap off.
     #[env("EMAIL_CODE_SENDS_PER_HOUR", default = 5)]
     pub sends_per_hour: u32,
+    /// Wrong codes one address may get per day, across all its challenges. Past it, codes for the
+    /// address are refused, right or wrong, and no new ones are sent until the day's allowance
+    /// comes back. 0 turns the cap off.
+    #[env("EMAIL_CODE_WRONG_CODES_PER_DAY", default = 25)]
+    pub wrong_codes_per_day: u32,
     /// How many times a database transaction is run when the database aborts it as the victim of
     /// a deadlock between racing requests. Each run starts over, so nothing is counted twice.
     #[env("EMAIL_CODE_TRANSACTION_ATTEMPTS", default = 5)]
@@ -72,6 +77,9 @@ pub enum InsecureConfig {
     /// No attempt is allowed, so no code could ever be redeemed.
     #[error("EMAIL_CODE_MAX_ATTEMPTS must be at least 1")]
     Attempts,
+    /// Neither the hourly send limit nor the daily wrong-code limit is on.
+    #[error("EMAIL_CODE_SENDS_PER_HOUR and EMAIL_CODE_WRONG_CODES_PER_DAY can't both be 0")]
+    Unlimited,
     /// No transaction would ever be run.
     #[error("EMAIL_CODE_TRANSACTION_ATTEMPTS must be at least 1")]
     TransactionAttempts,
@@ -263,6 +271,9 @@ impl EmailCodeConfig {
         if self.transaction_attempts < 1 {
             return Err(InsecureConfig::TransactionAttempts);
         }
+        if self.sends_per_hour == 0 && self.wrong_codes_per_day == 0 {
+            return Err(InsecureConfig::Unlimited);
+        }
 
         Ok(())
     }
@@ -336,6 +347,22 @@ mod tests {
         );
         // 31^6 codes over 5 attempts: about 1 in 177 million.
         assert!(31_u128.pow(6) / 5 > 100 * MINIMUM_SAFETY_FACTOR);
+    }
+
+    #[test]
+    fn guessing_must_be_limited_by_sends_or_by_wrong_codes() {
+        let limits = |sends_per_hour, wrong_codes_per_day| {
+            EmailCodeConfig {
+                sends_per_hour,
+                wrong_codes_per_day,
+                ..EmailCodeConfig::default()
+            }
+            .validate()
+        };
+
+        assert_eq!(limits(0, 0), Err(InsecureConfig::Unlimited));
+        assert_eq!(limits(1, 0), Ok(()));
+        assert_eq!(limits(0, 1), Ok(()));
     }
 
     #[test]

@@ -863,6 +863,7 @@ name = "email-code-for-laravel"
 version = "0.1.1"
 dependencies = [
  "hmac",
+ "idna",
  "laravel-rust",
  "proptest",
  "serde",

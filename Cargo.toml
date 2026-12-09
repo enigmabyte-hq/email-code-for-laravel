@@ -19,6 +19,8 @@ cargo-args = ["--features", "laravel-rust/database-sqlite"]
 laravel-rust = { version = "0.3", default-features = false, features = ["database"] }
 # Laravel for Rust has no public keyed hash, so HMAC comes from the crates it uses itself.
 hmac = "0.13"
+# Already part of Laravel for Rust, whose mailer writes international domains the same way.
+idna = "1.1"
 # Already part of Laravel for Rust. Named here so that a code can be a field of a mailable.
 serde = { version = "1", default-features = false }
 sha2 = "0.11"
