@@ -1,10 +1,29 @@
 //! Who a challenge is for and what it lets them do.
 
 use std::fmt;
+use std::str::FromStr;
+
+use serde::de::{self, Deserialize, Deserializer, Visitor};
+use serde::{Serialize, Serializer};
 
 /// An email address in the one form the crate compares and stores: ASCII, lowercase, with an
 /// international domain written in its `xn--` form, as the mailer writes it. `bob@münchen.de` is
 /// stored as `bob@xn--mnchen-3ya.de`.
+///
+/// Text becomes an address through [`Email::parse`], and `str::parse`, `TryFrom` and
+/// `Deserialize` all go through it, so an `Email` read from a form, a session or a job was parsed
+/// again on the way in:
+///
+/// ```
+/// use email_code_for_laravel::Email;
+///
+/// let typed: Email = " Bob@Example.com ".parse()?;
+/// let stored: Email = serde_json::from_str(&serde_json::to_string(&typed).unwrap()).unwrap();
+///
+/// assert_eq!(stored.as_str(), "bob@example.com");
+/// assert!(serde_json::from_str::<Email>("\"not an address\"").is_err());
+/// # Ok::<(), email_code_for_laravel::InvalidEmail>(())
+/// ```
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Email(String);
 
@@ -70,6 +89,83 @@ impl Email {
     pub fn is_exactly(&self, stored: &str) -> bool {
         self.0 == stored
     }
+
+    /// The row an account lookup found, when the address stored on it is exactly this one, and
+    /// `None` when there was no row or the database matched one it only treats as equal:
+    ///
+    /// ```
+    /// use email_code_for_laravel::Email;
+    ///
+    /// struct User {
+    ///     email: String,
+    /// }
+    ///
+    /// let email = Email::parse("bob@example.com")?;
+    /// let found = Some(User { email: "bob@exámple.com".to_owned() });
+    ///
+    /// assert!(email.matching(found, |user| &user.email).is_none());
+    /// # Ok::<(), email_code_for_laravel::InvalidEmail>(())
+    /// ```
+    #[must_use]
+    pub fn matching<T>(&self, found: Option<T>, stored: impl FnOnce(&T) -> &str) -> Option<T> {
+        found.filter(|row| self.is_exactly(stored(row)))
+    }
+}
+
+impl FromStr for Email {
+    type Err = InvalidEmail;
+
+    fn from_str(input: &str) -> Result<Self, Self::Err> {
+        Self::parse(input)
+    }
+}
+
+impl TryFrom<&str> for Email {
+    type Error = InvalidEmail;
+
+    fn try_from(input: &str) -> Result<Self, Self::Error> {
+        Self::parse(input)
+    }
+}
+
+impl TryFrom<String> for Email {
+    type Error = InvalidEmail;
+
+    fn try_from(input: String) -> Result<Self, Self::Error> {
+        Self::parse(&input)
+    }
+}
+
+impl AsRef<str> for Email {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Serialize for Email {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for Email {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Parsed;
+
+        impl Visitor<'_> for Parsed {
+            type Value = Email;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("an email address")
+            }
+
+            fn visit_str<E: de::Error>(self, input: &str) -> Result<Email, E> {
+                Email::parse(input).map_err(E::custom)
+            }
+        }
+
+        deserializer.deserialize_str(Parsed)
+    }
 }
 
 impl fmt::Display for Email {
@@ -125,6 +221,16 @@ impl fmt::Display for Email {
 ///     VerifiedEmail(email)
 /// }
 /// ```
+///
+/// Nor read one back from a session, a job or a request, where anyone could have written it:
+///
+/// ```compile_fail,E0277
+/// use email_code_for_laravel::VerifiedEmail;
+///
+/// fn remembered(json: &str) -> Option<VerifiedEmail> {
+///     serde_json::from_str(json).ok()
+/// }
+/// ```
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct VerifiedEmail(Email);
 
@@ -143,6 +249,13 @@ impl VerifiedEmail {
     #[must_use]
     pub fn is_exactly(&self, stored: &str) -> bool {
         self.0.is_exactly(stored)
+    }
+
+    /// The row an account lookup found, when the address stored on it is exactly this one, as
+    /// [`Email::matching`].
+    #[must_use]
+    pub fn matching<T>(&self, found: Option<T>, stored: impl FnOnce(&T) -> &str) -> Option<T> {
+        self.0.matching(found, stored)
     }
 
     /// The address.
@@ -390,6 +503,45 @@ mod tests {
             prop_assert!(verified.is_exactly(same));
             prop_assert_eq!(email.is_exactly(&other), other.as_bytes() == same.as_bytes());
             prop_assert_eq!(verified.is_exactly(&other), other.as_bytes() == same.as_bytes());
+        }
+
+        /// A lookup's row is kept exactly when its stored address is the same bytes, and no row
+        /// stays no row.
+        #[test]
+        fn a_found_row_is_kept_only_when_its_address_is_exact(
+            local in "[a-z0-9+_-]{1,10}",
+            domain in "[a-z0-9]{1,20}\\.[a-z]{2,6}",
+            stored in prop::option::of(prop_oneof!["\\PC{0,30}", Just(String::new())]),
+            same in any::<bool>(),
+            id in any::<u32>(),
+        ) {
+            let email = Email::parse(&format!("{local}@{domain}")).unwrap();
+            let verified = VerifiedEmail::new(email.clone());
+            let found = stored.map(|other| (id, if same { email.as_str().to_owned() } else { other }));
+            let expected = found.clone().filter(|(_, stored)| stored.as_bytes() == email.as_str().as_bytes());
+
+            prop_assert_eq!(email.matching(found.clone(), |(_, stored)| stored), expected.clone());
+            prop_assert_eq!(verified.matching(found, |(_, stored)| stored), expected);
+        }
+
+        /// Every way of turning text into an address agrees with `parse`, and an address written
+        /// out and read back is the same address.
+        #[test]
+        fn every_conversion_goes_through_parse(input in "\\PC{0,20}@?\\PC{0,20}|[a-zA-Z0-9.]{1,10}@[a-zA-Z0-9]{1,10}\\.[a-z]{2,4}") {
+            let parsed = Email::parse(&input);
+            let json = serde_json::to_string(&input).unwrap();
+
+            prop_assert_eq!(input.parse::<Email>(), parsed.clone());
+            prop_assert_eq!(Email::try_from(input.as_str()), parsed.clone());
+            prop_assert_eq!(Email::try_from(input.clone()), parsed.clone());
+            prop_assert_eq!(serde_json::from_str::<Email>(&json).ok(), parsed.clone().ok());
+
+            if let Ok(email) = parsed {
+                let written = serde_json::to_string(&email).unwrap();
+                prop_assert_eq!(&written, &serde_json::to_string(email.as_str()).unwrap());
+                prop_assert_eq!(serde_json::from_str::<Email>(&written).unwrap(), email.clone());
+                prop_assert_eq!(AsRef::<str>::as_ref(&email), email.as_str());
+            }
         }
 
         /// A name is a purpose exactly when it is 1 to 64 lowercase letters, digits, hyphens or

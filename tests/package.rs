@@ -293,6 +293,34 @@ async fn guessable_settings_stop_the_application_from_booting() {
 }
 
 #[laravel::test]
+async fn a_connection_the_application_does_not_have_stops_it_from_booting() {
+    let error = configure()
+        .with_env("EMAIL_CODE_CONNECTION", "nowhere")
+        .create()
+        .boot()
+        .await
+        .expect_err("booting should fail")
+        .to_string();
+
+    assert!(error.contains("nowhere"), "{error}");
+}
+
+#[laravel::test]
+async fn an_empty_connection_name_stops_the_application_from_booting() {
+    let error = configure()
+        .with_config(|config, _| {
+            config.section_mut::<EmailCodeConfig>().connection = Some(String::new());
+        })
+        .create()
+        .boot()
+        .await
+        .expect_err("booting should fail")
+        .to_string();
+
+    assert!(error.contains("EMAIL_CODE_CONNECTION is set but empty"), "{error}");
+}
+
+#[laravel::test]
 async fn settings_can_be_overridden_in_the_application() {
     let app = configure()
         .with_config(|config, _| {
