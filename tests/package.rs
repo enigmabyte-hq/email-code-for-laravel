@@ -6,7 +6,9 @@
 mod common;
 
 use common::{configure, create};
-use email_code_for_laravel::{Email, EmailCodeConfig, EmailCodes, Issue, Purpose, Rejection, SubmittedLink, Verdict};
+use email_code_for_laravel::{
+    CodeRules, Email, EmailCodeConfig, EmailCodes, Issue, Limits, Purpose, Rejection, Verdict,
+};
 use laravel::db;
 use laravel::testing::prelude::*;
 
@@ -43,7 +45,7 @@ async fn a_code_signs_in_once_and_only_its_hash_is_stored(app: Application) -> l
 
     let typed = format!(" {} ", challenge.code.expose().to_lowercase());
     let verdict = codes.verify_code(&ada(), &sign_in, &typed).await?;
-    assert_eq!(common::accepted(verdict), Some((ada(), sign_in.clone())));
+    assert_eq!(common::accepted(verdict), Some((ada(), sign_in)));
 
     assert_eq!(
         codes.verify_code(&ada(), &sign_in, &typed).await?,
@@ -65,7 +67,7 @@ async fn a_code_is_only_good_for_its_own_address_and_purpose(app: Application) -
     let challenge = send(&codes, &ada()).await;
     let code = challenge.code.expose();
     let grace = Email::parse("grace@example.test").unwrap();
-    let deleting = Purpose::new("delete-account").unwrap();
+    let deleting = Purpose::from_static("delete-account");
 
     assert_eq!(
         codes.verify_code(&grace, &Purpose::sign_in(), code).await?,
@@ -171,7 +173,7 @@ async fn an_address_gets_five_emails_an_hour_and_others_are_unaffected(app: Appl
         Some(5)
     );
     send(&codes, &Email::parse("grace@example.test").unwrap()).await;
-    let deleting = Purpose::new("delete-account").unwrap();
+    let deleting = Purpose::from_static("delete-account");
     assert!(matches!(codes.issue(&ada(), &deleting).await?, Issue::Sent(_)));
 
     Ok(())
@@ -202,17 +204,12 @@ async fn a_link_signs_in_once_and_closes_the_code() -> laravel::Result<()> {
         let challenge = send(&codes, &ada()).await;
         let link = challenge.link.expect("links are on");
 
-        let verdict = codes
-            .verify_link(&SubmittedLink::deliberate(link.expose()), &Purpose::sign_in())
-            .await?;
-        assert_eq!(common::accepted(verdict), Some((ada(), Purpose::sign_in())));
-
+        let sign_in = Purpose::sign_in();
         assert_eq!(
-            codes
-                .verify_link(&SubmittedLink::deliberate(link.expose()), &Purpose::sign_in())
-                .await?,
-            rejected(Rejection::Wrong)
+            common::post_link(&app, &codes, &sign_in, link.expose()).await,
+            Some((ada(), sign_in))
         );
+        assert_eq!(common::post_link(&app, &codes, &sign_in, link.expose()).await, None);
         assert_eq!(
             codes
                 .verify_code(&ada(), &Purpose::sign_in(), challenge.code.expose())
@@ -236,24 +233,15 @@ async fn the_code_and_link_can_each_work_once() -> laravel::Result<()> {
         let challenge = send(&codes, &ada()).await;
         let link = challenge.link.expect("links are on");
 
-        assert!(
-            codes
-                .verify_link(&SubmittedLink::deliberate(link.expose()), &Purpose::sign_in())
-                .await?
-                .is_accepted()
-        );
+        let sign_in = Purpose::sign_in();
+        assert!(common::post_link(&app, &codes, &sign_in, link.expose()).await.is_some());
         assert!(
             codes
                 .verify_code(&ada(), &Purpose::sign_in(), challenge.code.expose())
                 .await?
                 .is_accepted()
         );
-        assert!(
-            !codes
-                .verify_link(&SubmittedLink::deliberate(link.expose()), &Purpose::sign_in())
-                .await?
-                .is_accepted()
-        );
+        assert_eq!(common::post_link(&app, &codes, &sign_in, link.expose()).await, None);
 
         Ok(())
     })
@@ -284,10 +272,8 @@ async fn a_new_email_closes_a_link_whose_code_was_already_used() -> laravel::Res
         send(&codes, &ada()).await;
 
         assert_eq!(
-            codes
-                .verify_link(&SubmittedLink::deliberate(link.expose()), &Purpose::sign_in())
-                .await?,
-            rejected(Rejection::Wrong)
+            common::post_link(&app, &codes, &Purpose::sign_in(), link.expose()).await,
+            None
         );
 
         Ok(())
@@ -306,6 +292,160 @@ async fn guessable_settings_stop_the_application_from_booting() {
         .to_string();
 
     assert!(error.contains("the code can be guessed"), "{error}");
+}
+
+#[laravel::test]
+async fn a_connection_the_application_does_not_have_stops_it_from_booting() {
+    let error = configure()
+        .with_env("EMAIL_CODE_CONNECTION", "nowhere")
+        .create()
+        .boot()
+        .await
+        .expect_err("booting should fail")
+        .to_string();
+
+    assert!(error.contains("nowhere"), "{error}");
+}
+
+#[laravel::test]
+async fn an_empty_connection_name_stops_the_application_from_booting() {
+    let error = configure()
+        .with_config(|config, _| {
+            config.section_mut::<EmailCodeConfig>().connection = Some(String::new());
+        })
+        .create()
+        .boot()
+        .await
+        .expect_err("booting should fail")
+        .to_string();
+
+    assert!(error.contains("EMAIL_CODE_CONNECTION is set but empty"), "{error}");
+}
+
+const DELETING: Purpose = Purpose::from_static("delete-account");
+
+/// A purpose with settings of its own is sent and checked under them, and other purposes keep
+/// the application's.
+#[laravel::test]
+async fn a_purpose_can_have_settings_of_its_own() -> laravel::Result<()> {
+    const LONGER: CodeRules<'static> = CodeRules {
+        alphabet: "0123456789",
+        code_length: 9,
+        max_attempts: 1,
+    }
+    .checked();
+    const SHORTER: Limits = Limits {
+        ttl: 120,
+        send_cooldown: 0,
+        ..Limits::DEFAULT
+    }
+    .checked();
+
+    let app = configure()
+        .with_config(|config, _| {
+            let deleting = config.section_mut::<EmailCodeConfig>().purpose(DELETING);
+            deleting.rules = Some(LONGER);
+            deleting.limits = Some(SHORTER);
+            deleting.links = Some(true);
+        })
+        .create();
+
+    app.scope(async || {
+        let codes = app.resolve::<EmailCodes>().await;
+        let now = common::seconds_now();
+
+        let signing_in = send(&codes, &ada()).await;
+        assert_eq!(signing_in.code.expose().len(), 6);
+        assert!(signing_in.link.is_none());
+        assert_eq!(signing_in.expires_at.as_second(), now + 900);
+
+        let Issue::Sent(deleting) = codes.issue(&ada(), &DELETING).await? else {
+            panic!("the challenge was throttled")
+        };
+        assert_eq!(deleting.code.expose().len(), 9);
+        assert!(deleting.code.expose().bytes().all(|c| c.is_ascii_digit()));
+        assert!(deleting.link.is_some());
+        assert_eq!(deleting.expires_at.as_second(), now + 120);
+
+        // One wrong code burns the challenge for deleting, and signing in still has its five.
+        assert_eq!(
+            codes.verify_code(&ada(), &DELETING, "000000000").await?,
+            rejected(Rejection::Wrong)
+        );
+        assert_eq!(
+            codes.verify_code(&ada(), &DELETING, deleting.code.expose()).await?,
+            rejected(Rejection::LockedOut)
+        );
+        assert_eq!(
+            codes.verify_code(&ada(), &Purpose::sign_in(), "AAAAAA").await?,
+            rejected(Rejection::Wrong)
+        );
+        assert!(
+            codes
+                .verify_code(&ada(), &Purpose::sign_in(), signing_in.code.expose())
+                .await?
+                .is_accepted()
+        );
+
+        // No cooldown for deleting, and the right nine digits work.
+        let Issue::Sent(again) = codes.issue(&ada(), &DELETING).await? else {
+            panic!("the challenge was throttled")
+        };
+        assert!(
+            codes
+                .verify_code(&ada(), &DELETING, again.code.expose())
+                .await?
+                .is_accepted()
+        );
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn guessable_settings_for_one_purpose_stop_the_application_from_booting() {
+    let error = configure()
+        .with_config(|config, _| {
+            config.section_mut::<EmailCodeConfig>().purpose(DELETING).rules = Some(CodeRules {
+                alphabet: "0123456789",
+                code_length: 6,
+                max_attempts: 5,
+            });
+        })
+        .create()
+        .boot()
+        .await
+        .expect_err("booting should fail")
+        .to_string();
+
+    assert!(error.contains("the code can be guessed"), "{error}");
+}
+
+/// A challenge keeps the attempts it was sent with when the settings change before it is checked.
+#[laravel::test(app = create)]
+async fn a_challenge_keeps_the_limit_it_was_sent_with(app: Application) -> laravel::Result<()> {
+    let codes = app.resolve::<EmailCodes>().await;
+    let challenge = send(&codes, &ada()).await;
+    assert_eq!(codes.config().max_attempts, 5);
+    db::query!("UPDATE email_code_challenges SET max_attempts = 2")
+        .update()
+        .await?;
+
+    for _ in 0..2 {
+        assert_eq!(
+            codes.verify_code(&ada(), &Purpose::sign_in(), "AAAAAA").await?,
+            rejected(Rejection::Wrong)
+        );
+    }
+    assert_eq!(
+        codes
+            .verify_code(&ada(), &Purpose::sign_in(), challenge.code.expose())
+            .await?,
+        rejected(Rejection::LockedOut)
+    );
+
+    Ok(())
 }
 
 #[laravel::test]

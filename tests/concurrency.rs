@@ -7,8 +7,9 @@
 //! It is one test, because it works in the database itself and not in a per-test copy.
 
 use email_code_for_laravel::{
-    Challenge, Email, EmailCodeServiceProvider, EmailCodes, Issue, Purpose, SubmittedLink, Verdict,
+    Challenge, Email, EmailCodeServiceProvider, EmailCodes, Issue, LinkRoutes, Purpose, SubmittedLink, Verdict,
 };
+use laravel::container::Inject;
 use laravel::db;
 use laravel::testing::prelude::*;
 
@@ -34,7 +35,22 @@ fn create() -> Application {
         .with_providers(|providers| {
             providers.add(EmailCodeServiceProvider);
         })
+        .with_routing(|routing, _| {
+            routing.web(|route| {
+                route.post_link(LINK_ROUTE, redeem_link);
+            });
+        })
         .create()
+}
+
+const LINK_ROUTE: &str = "/race/link/{token}";
+
+async fn redeem_link(link: SubmittedLink, codes: Inject<EmailCodes>) -> laravel::Result<&'static str> {
+    Ok(if codes.verify_link(&link, &Purpose::sign_in()).await?.is_accepted() {
+        "accepted"
+    } else {
+        "rejected"
+    })
 }
 
 async fn sent(codes: &EmailCodes, email: &Email) -> Challenge {
@@ -105,13 +121,15 @@ async fn racing_requests_get_no_extra_guesses_and_one_redemption() {
             // The link, opened by many requests at once, signs in exactly one of them.
             let email = Email::parse(&format!("same-link-{round}@example.test")).unwrap();
             let challenge = sent(&codes, &email).await;
-            let link = SubmittedLink::deliberate(challenge.link.as_ref().unwrap().expose());
-            let verdicts = all((0..RACERS).map(|_| codes.verify_link(&link, &sign_in))).await;
-            let accepted = verdicts
-                .iter()
-                .filter(|verdict| verdict.as_ref().unwrap().is_accepted())
-                .count();
-            assert_eq!(accepted, 1, "round {round}: {verdicts:?}");
+            let uri = LINK_ROUTE.replace("{token}", challenge.link.as_ref().unwrap().expose());
+            let answers = all((0..RACERS).map(|_| async { app.post(uri.as_str()).await.text() })).await;
+            let accepted = answers.iter().filter(|answer| *answer == "accepted").count();
+            assert_eq!(accepted, 1, "round {round}: {answers:?}");
+            assert!(
+                answers
+                    .iter()
+                    .all(|answer| answer == "accepted" || answer == "rejected")
+            );
 
             // Many wrong guesses at once are all counted, and no more are let through than allowed.
             let email = Email::parse(&format!("guesses-{round}@example.test")).unwrap();

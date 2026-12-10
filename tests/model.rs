@@ -6,7 +6,7 @@
 mod common;
 
 use email_code_for_laravel::{
-    Challenge, Email, EmailCodes, Issue, Purpose, Rejection, SubmittedLink, Verdict, VerifiedEmail,
+    Challenge, Email, EmailCodeConfig, EmailCodes, Issue, Purpose, Rejection, Verdict, VerifiedEmail,
 };
 use laravel::db::{self, values};
 use laravel::foundation::ApplicationBuilder;
@@ -44,26 +44,27 @@ async fn sent(codes: &EmailCodes, email: &Email, purpose: &Purpose) -> Challenge
 /// reference model in agreement at every step.
 #[laravel::test]
 async fn the_service_agrees_with_the_model() {
-    let app = common::create();
     let mut runner = runner();
     let inputs = (common::settings(), common::steps());
 
-    app.scope(async || {
-        app.freeze_time();
-        let service = app.resolve::<EmailCodes>().await;
+    for case in 0..cases() {
+        let (settings, steps) = inputs.new_tree(&mut runner).unwrap().current();
+        // Settings belong to the application, so each case gets an application of its own.
+        let registered = settings.registered.clone();
+        let app = common::configure()
+            .with_config(move |config, _| *config.section_mut::<EmailCodeConfig>() = registered.clone())
+            .create();
 
-        for case in 0..cases() {
-            let (settings, steps) = inputs.new_tree(&mut runner).unwrap().current();
-            let codes = service.with_config(settings.clone()).unwrap();
-            db::table("email_code_challenges").delete().await.unwrap();
-            laravel::cache::flush().await.unwrap();
+        app.scope(async || {
+            app.freeze_time();
+            let codes = app.resolve::<EmailCodes>().await;
 
-            if let Err(disagreement) = common::play(&app, &codes, &steps).await {
+            if let Err(disagreement) = common::play(&app, &codes, &settings.in_force, &steps).await {
                 panic!("case {case}: {disagreement}\nsettings: {settings:#?}\nsteps: {steps:#?}");
             }
-        }
-    })
-    .await;
+        })
+        .await;
+    }
 }
 
 /// Addresses a database may compare as equal: the same letters with and without accents, in
@@ -143,7 +144,7 @@ async fn look_alike_addresses_never_share_a_challenge() {
                 "{first} and {second}"
             );
             let verdict = codes.verify_code(&first, &sign_in, code).await.unwrap();
-            assert_eq!(common::accepted(verdict), Some((first.clone(), sign_in.clone())));
+            assert_eq!(common::accepted(verdict), Some((first.clone(), sign_in)));
         }
 
         assert!(
@@ -345,26 +346,18 @@ async fn links_return_the_exact_address_and_purpose_on_every_database() {
                 continue;
             };
             parsed += 1;
-            let purpose = Purpose::new(&purpose).unwrap();
+            let purpose = common::purpose_named(&purpose);
             app.travel_to(laravel::time::Timestamp::from_second(at).unwrap());
 
             let challenge = sent(&codes, &email, &purpose).await;
             assert_eq!(challenge.expires_at.as_second(), at + 900);
 
             let link = challenge.link.expect("links are on");
-            let verdict = codes
-                .verify_link(&SubmittedLink::deliberate(link.expose()), &purpose)
-                .await
-                .unwrap();
-            let Verdict::Accepted {
-                email: by_link,
-                purpose: for_purpose,
-            } = verdict
-            else {
-                panic!("the link for {email} was rejected: {verdict:?}")
+            let Some((by_link, for_purpose)) = common::post_link(&app, &codes, &purpose, link.expose()).await else {
+                panic!("the link for {email} was rejected")
             };
             assert_eq!(for_purpose, purpose);
-            verified_is(&by_link, &email);
+            assert_eq!(by_link, email);
 
             // The code of a second challenge proves the same address.
             let code = sent(&codes, &email, &purpose).await.code;

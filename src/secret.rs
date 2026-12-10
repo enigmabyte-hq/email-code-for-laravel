@@ -158,8 +158,7 @@ impl Code {
 
     /// What a person typed, as the code it would be: spaces and hyphens dropped, letters
     /// capitalised. Returns `None` when it couldn't be a code under these settings.
-    #[must_use]
-    pub fn from_input(input: &str, config: &EmailCodeConfig) -> Option<Self> {
+    pub(crate) fn from_input(input: &str, config: &EmailCodeConfig) -> Option<Self> {
         let code: String = input
             .chars()
             .filter(|c| !c.is_whitespace() && *c != '-')
@@ -178,8 +177,7 @@ impl LinkToken {
     }
 
     /// A token as it arrived in a request. Returns `None` when it isn't shaped like one.
-    #[must_use]
-    pub fn from_input(input: &str) -> Option<Self> {
+    pub(crate) fn from_input(input: &str) -> Option<Self> {
         let shaped = input.len() == LINK_TOKEN_LENGTH && input.bytes().all(|c| c.is_ascii_alphanumeric());
 
         shaped.then(|| Self(input.to_owned()))
@@ -342,7 +340,8 @@ mod tests {
         ) {
             let code = Code::generate(&EmailCodeConfig::default());
             let (a, b) = (Email::parse(&a).unwrap(), Email::parse(&b).unwrap());
-            let (purpose_a, purpose_b) = (Purpose::new(&purpose_a).unwrap(), Purpose::new(&purpose_b).unwrap());
+            let fixed = |name: String| Purpose::from_static(Box::leak(name.into_boxed_str()));
+            let (purpose_a, purpose_b) = (fixed(purpose_a), fixed(purpose_b));
             let same = a == b && purpose_a == purpose_b;
             let stored = hasher().code(&a, &purpose_a, &code);
 
@@ -412,8 +411,7 @@ mod tests {
     #[test]
     fn parts_are_length_prefixed() {
         let code = Code::from_input("ABCDEF", &EmailCodeConfig::default()).unwrap();
-        let hash =
-            |email, purpose| hasher().code(&Email::parse(email).unwrap(), &Purpose::new(purpose).unwrap(), &code);
+        let hash = |email, purpose| hasher().code(&Email::parse(email).unwrap(), &Purpose::from_static(purpose), &code);
 
         assert_ne!(hash("a@b.testx", "y"), hash("a@b.test", "xy"));
     }

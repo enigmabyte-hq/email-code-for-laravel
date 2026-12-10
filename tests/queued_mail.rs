@@ -134,19 +134,18 @@ fn text_wrapped_in_base64_and_json_counts_as_readable() {
 /// there. The second half shows that the first is looking in the right place.
 #[laravel::test]
 async fn a_queued_email_does_not_show_its_code_or_link_in_the_queue_table() {
-    let app = configure().create();
     let mut runner = TestRunner::new(Config::default());
     let lengths = 6_usize..=32;
+    let email = Email::parse("ada@example.test").unwrap();
 
-    app.scope(async || {
-        let service = app.resolve::<EmailCodes>().await;
-        let email = Email::parse("ada@example.test").unwrap();
+    for case in 0..25 {
+        let code_length = lengths.new_tree(&mut runner).unwrap().current();
+        let app = configure()
+            .with_env("EMAIL_CODE_LENGTH", code_length.to_string())
+            .create();
 
-        for case in 0..25 {
-            let code_length = lengths.new_tree(&mut runner).unwrap().current();
-            let mut settings = service.config().clone();
-            settings.code_length = code_length;
-            let codes = service.with_config(settings).unwrap();
+        app.scope(async || {
+            let codes = app.resolve::<EmailCodes>().await;
             db::table("jobs").delete().await.unwrap();
 
             let Issue::Sent(challenge) = codes.issue(&email, &Purpose::sign_in()).await.unwrap() else {
@@ -176,7 +175,7 @@ async fn a_queued_email_does_not_show_its_code_or_link_in_the_queue_table() {
                 readable(&queued[1]).iter().any(|text| text.contains(&marker)),
                 "case {case}: a plain job's text should be readable, or this test proves nothing"
             );
-        }
-    })
-    .await;
+        })
+        .await;
+    }
 }

@@ -51,21 +51,22 @@ const PARAMETER: &str = "{token}";
 /// }
 /// ```
 ///
+/// And an application can't make one from a token itself, so every `SubmittedLink` came in with a
+/// `POST`:
+///
+/// ```compile_fail,E0423
+/// use email_code_for_laravel::SubmittedLink;
+///
+/// fn submitted(token: String) -> SubmittedLink {
+///     SubmittedLink(token.into())
+/// }
+/// ```
+///
 /// Its `Debug` output hides the token.
 #[derive(Clone)]
 pub struct SubmittedLink(Zeroizing<String>);
 
 impl SubmittedLink {
-    /// A token that reached you some other way than a link route's `{token}` parameter, such as
-    /// a field of a JSON body.
-    ///
-    /// Nothing checks the request here, so you vouch for it: the person asked for this just now,
-    /// and no `GET`, link preview or mail scanner can reach the code that calls this.
-    #[must_use]
-    pub fn deliberate(token: &str) -> Self {
-        Self(Zeroizing::new(token.to_owned()))
-    }
-
     pub(crate) fn token(&self) -> &str {
         &self.0
     }
@@ -187,7 +188,7 @@ mod tests {
 
     #[test]
     fn debug_output_hides_the_token() {
-        let link = SubmittedLink::deliberate(&laravel::str::random(43));
+        let link = SubmittedLink(Zeroizing::new(laravel::str::random(43)));
 
         assert_eq!(format!("{link:?}"), "SubmittedLink(redacted)");
     }

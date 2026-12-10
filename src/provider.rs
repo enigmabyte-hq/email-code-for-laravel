@@ -31,7 +31,13 @@ impl ServiceProvider for EmailCodeServiceProvider {
     }
 
     fn boot(&self, app: &Container) -> impl Future<Output = laravel::Result<()>> {
-        std::future::ready(EmailCodes::from_config(app.config()).map(|_| ()))
+        std::future::ready(EmailCodes::from_config(app.config()).and_then(|codes| {
+            // A connection the application doesn't have would otherwise fail the first sign-in.
+            match &codes.config().connection {
+                Some(connection) => laravel::db::connection(connection).map(|_| ()),
+                None => Ok(()),
+            }
+        }))
     }
 }
 
