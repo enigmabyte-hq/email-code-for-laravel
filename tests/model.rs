@@ -166,14 +166,51 @@ async fn users_matching(email: &str) -> Vec<String> {
     found
 }
 
+/// Fills the users table with pairs of look-alike addresses as `Email::parse` writes them, in
+/// any letter case, and checks that a lookup by `email = ?` for each finds its own row and no
+/// other.
+async fn each_parsed_address_finds_only_its_own_user() {
+    let mut runner = runner();
+    let inputs = (look_alike_addresses(), any::<bool>());
+
+    let mut checked = 0;
+    for _ in 0..cases() {
+        let ((first, second), shout) = inputs.new_tree(&mut runner).unwrap().current();
+        let second = if shout { second.to_uppercase() } else { second };
+        let (Ok(first), Ok(second)) = (Email::parse(&first), Email::parse(&second)) else {
+            continue;
+        };
+        db::table("users").delete().await.unwrap();
+        db::table("users")
+            .insert(values! { email: first.as_str() })
+            .await
+            .unwrap();
+        if first != second {
+            db::table("users")
+                .insert(values! { email: second.as_str() })
+                .await
+                .unwrap();
+        }
+
+        for email in [&first, &second] {
+            let found = users_matching(email.as_str()).await;
+            assert_eq!(found, vec![email.as_str().to_owned()], "{first} and {second}");
+            assert!(email.is_exactly(&found[0]));
+            assert_eq!(email.as_str(), found[0]);
+        }
+        assert_eq!(first.is_exactly(second.as_str()), first == second);
+        checked += 1;
+    }
+
+    assert!(checked > cases() / 4, "only {checked} pairs were checked");
+}
+
 /// An application finds the account for a verified address with `email = ?` on a users table
 /// in the database's default collation. MySQL and MariaDB match look-alikes there by default,
 /// which the first check shows; addresses from `Email::parse` each find only their own row.
 #[laravel::test]
 async fn parsed_addresses_find_only_their_own_user() {
     let app = common::configure().with_migrations(test_tables()).create();
-    let mut runner = runner();
-    let inputs = (look_alike_addresses(), any::<bool>());
     let database = std::env::var("DATABASE_URL").unwrap_or_default();
     let folds_accents = database.starts_with("mysql") || database.starts_with("mariadb");
 
@@ -194,36 +231,83 @@ async fn parsed_addresses_find_only_their_own_user() {
             assert_ne!(typed.as_str(), found);
         }
 
-        let mut checked = 0;
-        for _ in 0..cases() {
-            let ((first, second), shout) = inputs.new_tree(&mut runner).unwrap().current();
-            let second = if shout { second.to_uppercase() } else { second };
-            let (Ok(first), Ok(second)) = (Email::parse(&first), Email::parse(&second)) else {
-                continue;
-            };
-            db::table("users").delete().await.unwrap();
-            db::table("users")
-                .insert(values! { email: first.as_str() })
-                .await
-                .unwrap();
-            if first != second {
-                db::table("users")
-                    .insert(values! { email: second.as_str() })
-                    .await
-                    .unwrap();
-            }
+        each_parsed_address_finds_only_its_own_user().await;
+    })
+    .await;
+}
 
-            for email in [&first, &second] {
-                let found = users_matching(email.as_str()).await;
-                assert_eq!(found, vec![email.as_str().to_owned()], "{first} and {second}");
-                assert!(email.is_exactly(&found[0]));
-                assert_eq!(email.as_str(), found[0]);
-            }
-            assert_eq!(first.is_exactly(second.as_str()), first == second);
-            checked += 1;
-        }
+/// PostgreSQL compares text exactly by default, but a column can be given a collation that
+/// ignores accents and case, and then it matches look-alikes as MySQL and MariaDB do by default.
+/// The first check shows that on such a column. Addresses from `Email::parse` each find only
+/// their own row there too. The other databases have no such collation to set up, so the test
+/// has nothing to check on them.
+#[laravel::test]
+async fn parsed_addresses_find_only_their_own_user_under_an_accent_blind_postgres_collation() {
+    let database = std::env::var("DATABASE_URL").unwrap_or_default();
+    if !database.starts_with("postgres") {
+        return;
+    }
+    let app = common::configure().with_migrations(test_tables()).create();
 
-        assert!(checked > cases() / 4, "only {checked} pairs were checked");
+    app.scope(async || {
+        db::query!(
+            "CREATE COLLATION IF NOT EXISTS email_code_accent_blind
+                (provider = icu, locale = 'und-u-ks-level1', deterministic = false)"
+        )
+        .unprepared()
+        .await
+        .unwrap();
+        db::query!("ALTER TABLE users ALTER COLUMN email TYPE varchar(254) COLLATE email_code_accent_blind")
+            .unprepared()
+            .await
+            .unwrap();
+
+        db::table("users")
+            .insert(values! { email: "bob@exámple.com" })
+            .await
+            .unwrap();
+        assert_eq!(
+            users_matching("bob@example.com").await,
+            vec!["bob@exámple.com".to_owned()],
+            "the collation doesn't ignore accents, so this test would show nothing"
+        );
+        assert_eq!(users_matching("BOB@EXAMPLE.COM").await.len(), 1);
+
+        each_parsed_address_finds_only_its_own_user().await;
+    })
+    .await;
+}
+
+/// SQLite compares text exactly by default. The loosest collation it has built in is `NOCASE`,
+/// which ignores the case of ASCII letters and nothing else, so an accented look-alike stays a
+/// different address even there. Addresses from `Email::parse` each find only their own row.
+#[laravel::test]
+async fn parsed_addresses_find_only_their_own_user_under_sqlites_loosest_collation() {
+    if std::env::var("DATABASE_URL").is_ok_and(|database| !database.starts_with("sqlite")) {
+        return;
+    }
+    let app = common::configure().with_migrations(test_tables()).create();
+
+    app.scope(async || {
+        db::query!("DROP TABLE users").unprepared().await.unwrap();
+        db::query!("CREATE TABLE users (id integer primary key, email varchar(254) COLLATE NOCASE)")
+            .unprepared()
+            .await
+            .unwrap();
+
+        db::table("users")
+            .insert(values! { email: "bob@exámple.com" })
+            .await
+            .unwrap();
+        assert_eq!(users_matching("bob@example.com").await.len(), 0);
+        assert_eq!(users_matching("BOB@EXÁMPLE.COM").await.len(), 0);
+        assert_eq!(
+            users_matching("BOB@exámple.COM").await.len(),
+            1,
+            "the column doesn't ignore ASCII case, so this test would show nothing"
+        );
+
+        each_parsed_address_finds_only_its_own_user().await;
     })
     .await;
 }
