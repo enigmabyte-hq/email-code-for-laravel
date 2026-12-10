@@ -13,6 +13,7 @@ What changed in each release, and what an application has to change to move to i
 - `Code::from_input` and `LinkToken::from_input` are private.
 - `EmailCodes::with_config` is removed. A purpose's own settings are set once, with `EmailCodeConfig::purpose`, and `issue`, `verify_code` and `verify_link` use them for that purpose.
 - `EmailCodeConfig`, `Challenge`, `Rejection` and `InsecureConfig` are `#[non_exhaustive]`.
+- The stored hash of a link covers the purpose it was sent for as well as its token.
 - The check at startup also compares the number of possible codes with the wrong codes the limits allow one address in a day: `EMAIL_CODE_WRONG_CODES_PER_DAY`, or 24 times `EMAIL_CODE_SENDS_PER_HOUR` times `EMAIL_CODE_MAX_ATTEMPTS` when that is lower or the daily limit is off. There must be at least 1,000,000 codes for each. A refusal is `InsecureConfig::GuessableInADay`.
 
 ### Added
@@ -31,6 +32,7 @@ What changed in each release, and what an application has to change to move to i
 - Replace `SubmittedLink::deliberate(..)` with a `POST` to a `post_link` route that has the token in its path.
 - Replace `EmailCodeConfig { field: value, ..other }` with assignments to the value from `config.section_mut::<EmailCodeConfig>()` or from `EmailCodeConfig::default()`. `with_rules` and `with_limits` work as before.
 - Add a wildcard arm to a `match` on `Rejection` or `InsecureConfig`.
+- Links sent before the upgrade are rejected, because a link is now stored as a hash of its token and its purpose. Codes sent before it still work. A link lasts `EMAIL_CODE_TTL` at most, 15 minutes by default.
 - If the application no longer starts and names `EMAIL_CODE_LENGTH`, lengthen the code to what the message says, or lower the limit it names. The defaults pass. Seven digits with the default limits do not: they need `EMAIL_CODE_WRONG_CODES_PER_DAY=10` or eight digits.
 
 ## 0.2.0 (2026-12-09)

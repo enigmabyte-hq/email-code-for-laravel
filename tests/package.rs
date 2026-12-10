@@ -222,6 +222,42 @@ async fn a_link_signs_in_once_and_closes_the_code() -> laravel::Result<()> {
     .await
 }
 
+/// A link is found by a keyed hash of its token and the purpose it was sent for, so it is good
+/// for that purpose alone, whatever the row's `purpose` column is made to say.
+#[laravel::test]
+async fn a_link_is_only_good_for_the_purpose_it_was_sent_for() -> laravel::Result<()> {
+    let app = configure().with_env("EMAIL_CODE_LINKS", "true").create();
+
+    app.scope(async || {
+        let codes = app.resolve::<EmailCodes>().await;
+        let sign_in = Purpose::sign_in();
+        let link = send(&codes, &ada()).await.link.expect("links are on");
+
+        assert_eq!(codes.link_email(link.expose(), &DELETING).await?, None);
+        assert_eq!(common::post_link(&app, &codes, &DELETING, link.expose()).await, None);
+        assert_eq!(codes.link_email(link.expose(), &sign_in).await?, Some(ada()));
+
+        db::table("email_code_challenges")
+            .update(db::values! { purpose: DELETING.as_str() })
+            .await?;
+        for purpose in [DELETING, sign_in] {
+            assert_eq!(codes.link_email(link.expose(), &purpose).await?, None);
+            assert_eq!(common::post_link(&app, &codes, &purpose, link.expose()).await, None);
+        }
+
+        db::table("email_code_challenges")
+            .update(db::values! { purpose: sign_in.as_str() })
+            .await?;
+        assert_eq!(
+            common::post_link(&app, &codes, &sign_in, link.expose()).await,
+            Some((ada(), sign_in))
+        );
+
+        Ok(())
+    })
+    .await
+}
+
 #[laravel::test]
 async fn the_code_and_link_can_each_work_once() -> laravel::Result<()> {
     let app = configure()

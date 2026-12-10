@@ -145,7 +145,9 @@ async fn claim(rows: impl db::IntoCondition) -> laravel::Result<()> {
     Ok(())
 }
 
-/// The challenge whose link has this hash, while the link is open for this purpose.
+/// The challenge whose link has this hash, while the link is open for this purpose. The hash is
+/// of the token and the purpose, so it alone tells a link for one purpose from a link for another
+/// whatever way the database compares the `purpose` column.
 fn open_link(link_hash: &str, purpose: &Purpose, now: i64) -> db::Condition {
     col("link_hash").eq(link_hash) & col("purpose").eq(purpose.as_str()) & col("expires_at").gt(now)
 }
@@ -211,7 +213,7 @@ impl EmailCodes {
         let code = Code::generate(config);
         let link = config.links.then(LinkToken::generate);
         let code_hash = self.hasher.code(email, purpose, &code);
-        let link_hash = link.as_ref().map(|link| self.hasher.link(link));
+        let link_hash = link.as_ref().map(|link| self.hasher.link(purpose, link));
         let recipient = self.hasher.recipient(email, purpose);
         let expires_at = laravel::now().timestamp().as_second() + i64::from(config.ttl);
 
@@ -369,7 +371,7 @@ impl EmailCodes {
     /// [`join_transactions`](EmailCodeConfig::join_transactions) on it joins that transaction, and
     /// the link is used up only if the transaction commits. Also fails when the database does.
     pub async fn verify_link(&self, link: &SubmittedLink, purpose: &Purpose) -> laravel::Result<Verdict> {
-        let link_hash = LinkToken::from_input(link.token()).map(|token| self.hasher.link(&token));
+        let link_hash = LinkToken::from_input(link.token()).map(|token| self.hasher.link(purpose, &token));
         let now = laravel::now().timestamp().as_second();
         let config = &self.config.for_purpose(purpose);
 
@@ -419,7 +421,7 @@ impl EmailCodes {
         let Some(token) = LinkToken::from_input(token) else {
             return Ok(None);
         };
-        let link_hash = self.hasher.link(&token);
+        let link_hash = self.hasher.link(purpose, &token);
         let now = laravel::now().timestamp().as_second();
 
         let open: Option<Row> = db::table(TABLE)
