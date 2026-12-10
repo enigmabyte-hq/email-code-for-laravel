@@ -120,6 +120,9 @@ pub fn seconds_now() -> i64 {
 
 const EMAILS: [&str; 2] = ["ada@example.test", "grace@example.test"];
 const PURPOSES: [&str; 2] = ["sign-in", "delete-account"];
+/// The same purposes as constants. The model's steps use these, and the link route reads its
+/// purpose from the URL when the request comes in, so both ways of naming one are played.
+const FIXED_PURPOSES: [Purpose; 2] = [Purpose::sign_in(), Purpose::from_static(PURPOSES[1])];
 
 /// An address and purpose, as indexes into the lists above.
 type Slot = (usize, usize);
@@ -438,10 +441,7 @@ impl Model {
 }
 
 fn address(slot: Slot) -> (Email, Purpose) {
-    (
-        Email::parse(EMAILS[slot.0]).unwrap(),
-        Purpose::new(PURPOSES[slot.1]).unwrap(),
-    )
+    (Email::parse(EMAILS[slot.0]).unwrap(), FIXED_PURPOSES[slot.1].clone())
 }
 
 /// A code one character away from `code`, or a fixed code when there is none to be near.

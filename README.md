@@ -187,9 +187,12 @@ Because the token is in the URL, set `Referrer-Policy: no-referrer` (or `same-or
 Use a purpose of your own to confirm something sensitive by email. A code issued for one purpose is designed not to be accepted for another:
 
 ```rust
-let deleting = Purpose::new("delete-account")?;
-codes.issue(&email, &deleting).await?;
+const DELETING: Purpose = Purpose::from_static("delete-account"); // a misnamed purpose here is a compile error
+
+codes.issue(&email, &DELETING).await?;
 ```
+
+`Purpose::new(..)` makes one from a name that is only known when the application runs.
 
 ## Configuration
 
