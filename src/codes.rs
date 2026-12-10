@@ -119,23 +119,6 @@ impl Verdict {
     pub fn is_accepted(&self) -> bool {
         matches!(self, Self::Accepted { .. })
     }
-
-    /// The address whose owner redeemed the code or link, or `None` for a rejection.
-    ///
-    /// ```
-    /// use email_code_for_laravel::{Email, EmailCodes, Purpose, VerifiedEmail};
-    ///
-    /// async fn verify(codes: &EmailCodes, email: &Email, typed: &str) -> laravel::Result<Option<VerifiedEmail>> {
-    ///     Ok(codes.verify_code(email, &Purpose::sign_in(), typed).await?.accepted())
-    /// }
-    /// ```
-    #[must_use]
-    pub fn accepted(self) -> Option<VerifiedEmail> {
-        match self {
-            Self::Accepted { email, .. } => Some(email),
-            Self::Rejected(_) => None,
-        }
-    }
 }
 
 #[derive(db::FromRow)]
@@ -185,11 +168,9 @@ fn inside_a_transaction() -> laravel::Error {
 
 /// Issues and redeems challenges in the application's database, on the application's clock.
 ///
-/// Queries run on the connection named by [`connection`](EmailCodeConfig::connection)
-/// (`EMAIL_CODE_CONNECTION`), or on whichever connection is the default where you call a method
-/// when none is named. Sending and links join a transaction that is open there.
-/// [`verify_code`](Self::verify_code) returns an error inside one, unless
-/// [`join_transactions`](EmailCodeConfig::join_transactions) is on.
+/// Queries run on whichever connection is the default where you call a method. Sending and links
+/// join a transaction that is open there. [`verify_code`](Self::verify_code) returns an error
+/// inside one, unless [`join_transactions`](EmailCodeConfig::join_transactions) is on.
 #[derive(Clone, Debug)]
 pub struct EmailCodes {
     config: EmailCodeConfig,
@@ -219,10 +200,6 @@ impl EmailCodes {
     /// Makes a new challenge for the address and closes any earlier one, unless it was sent one
     /// too recently or too often. Send the returned code (and link) yourself.
     pub async fn issue(&self, email: &Email, purpose: &Purpose) -> laravel::Result<Issue> {
-        self.on_connection(self.issue_there(email, purpose)).await
-    }
-
-    async fn issue_there(&self, email: &Email, purpose: &Purpose) -> laravel::Result<Issue> {
         let config = &self.config.for_purpose(purpose);
         if let Err(throttled) = self.take_a_send(config, email, purpose).await? {
             return Ok(Issue::Throttled(throttled));
@@ -279,10 +256,6 @@ impl EmailCodes {
     /// (`EMAIL_CODE_JOIN_TRANSACTIONS=true`) if that transaction always commits after a rejected
     /// code. Also fails when the database or the cache store does.
     pub async fn verify_code(&self, email: &Email, purpose: &Purpose, input: &str) -> laravel::Result<Verdict> {
-        self.on_connection(self.verify_code_there(email, purpose, input)).await
-    }
-
-    async fn verify_code_there(&self, email: &Email, purpose: &Purpose, input: &str) -> laravel::Result<Verdict> {
         let config = &self.config.for_purpose(purpose);
         let now = laravel::now().timestamp().as_second();
         let typed = Code::from_input(input, config);
@@ -385,10 +358,6 @@ impl EmailCodes {
     /// not redeem anything: mail scanners and browsers follow links on their own and would spend
     /// it.
     pub async fn verify_link(&self, link: &SubmittedLink, purpose: &Purpose) -> laravel::Result<Verdict> {
-        self.on_connection(self.verify_link_there(link, purpose)).await
-    }
-
-    async fn verify_link_there(&self, link: &SubmittedLink, purpose: &Purpose) -> laravel::Result<Verdict> {
         let Some(token) = LinkToken::from_input(link.token()) else {
             return Ok(Verdict::Rejected(Rejection::Wrong));
         };
@@ -434,10 +403,6 @@ impl EmailCodes {
     ///
     /// For the page the email links to, as in "Sign in as ada@example.com?".
     pub async fn link_email(&self, token: &str, purpose: &Purpose) -> laravel::Result<Option<Email>> {
-        self.on_connection(self.link_email_there(token, purpose)).await
-    }
-
-    async fn link_email_there(&self, token: &str, purpose: &Purpose) -> laravel::Result<Option<Email>> {
         let Some(token) = LinkToken::from_input(token) else {
             return Ok(None);
         };
@@ -456,36 +421,7 @@ impl EmailCodes {
     pub async fn purge(&self) -> laravel::Result<u64> {
         let now = laravel::now().timestamp().as_second();
 
-        // A query takes the connection that is the default when `delete` is called, not when its
-        // future is polled, so the call is made inside the future that runs on the connection.
-        self.on_connection(async { db::table(TABLE).filter(col("expires_at").le(now)).delete().await })
-            .await
-    }
-
-    /// Deletes every challenge sent to the address for `purpose`, used or not, and returns how
-    /// many. Its codes and links stop working. The send and wrong-code counts of the address are
-    /// left as they are.
-    pub async fn forget(&self, email: &Email, purpose: &Purpose) -> laravel::Result<u64> {
-        let recipient = self.hasher.recipient(email, purpose);
-
-        self.on_connection(async {
-            db::table(TABLE)
-                .filter(col("recipient").eq(recipient.as_str()))
-                .delete()
-                .await
-        })
-        .await
-    }
-
-    /// Runs `work` with the configured connection as the default, when one is configured.
-    async fn on_connection<T>(&self, work: impl Future<Output = T>) -> T {
-        // On the heap, so a caller's future doesn't grow by the whole of a method's state.
-        let work = Box::pin(work);
-
-        match &self.config.connection {
-            Some(connection) => db::using_connection(connection.as_str(), work).await,
-            None => work.await,
-        }
+        db::table(TABLE).filter(col("expires_at").le(now)).delete().await
     }
 
     /// The rate limiter key and limit for an address's wrong codes, when that cap is on.

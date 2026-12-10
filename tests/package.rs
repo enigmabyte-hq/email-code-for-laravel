@@ -294,34 +294,6 @@ async fn guessable_settings_stop_the_application_from_booting() {
     assert!(error.contains("the code can be guessed"), "{error}");
 }
 
-#[laravel::test]
-async fn a_connection_the_application_does_not_have_stops_it_from_booting() {
-    let error = configure()
-        .with_env("EMAIL_CODE_CONNECTION", "nowhere")
-        .create()
-        .boot()
-        .await
-        .expect_err("booting should fail")
-        .to_string();
-
-    assert!(error.contains("nowhere"), "{error}");
-}
-
-#[laravel::test]
-async fn an_empty_connection_name_stops_the_application_from_booting() {
-    let error = configure()
-        .with_config(|config, _| {
-            config.section_mut::<EmailCodeConfig>().connection = Some(String::new());
-        })
-        .create()
-        .boot()
-        .await
-        .expect_err("booting should fail")
-        .to_string();
-
-    assert!(error.contains("EMAIL_CODE_CONNECTION is set but empty"), "{error}");
-}
-
 const DELETING: Purpose = Purpose::from_static("delete-account");
 
 /// A purpose with settings of its own is sent and checked under them, and other purposes keep
