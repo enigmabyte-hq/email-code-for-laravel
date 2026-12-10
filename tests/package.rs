@@ -258,6 +258,49 @@ async fn a_link_is_only_good_for_the_purpose_it_was_sent_for() -> laravel::Resul
     .await
 }
 
+/// Only the newest challenge's link is open. Two emails requested at the same moment can each
+/// be saved without closing the other, which is the state this test puts the table in: the
+/// earlier link is then neither shown nor redeemed, and the newer one works.
+#[laravel::test]
+async fn only_the_newest_challenges_link_is_open() -> laravel::Result<()> {
+    let app = configure()
+        .with_envs([("EMAIL_CODE_LINKS", "true"), ("EMAIL_CODE_SEND_COOLDOWN", "0")])
+        .create();
+
+    app.scope(async || {
+        let codes = app.resolve::<EmailCodes>().await;
+        let sign_in = Purpose::sign_in();
+        let earlier = send(&codes, &ada()).await.link.expect("links are on");
+        let saved: Option<String> = db::table("email_code_challenges").value("link_hash").await?.flatten();
+        let saved = saved.expect("the link's hash is stored");
+        let grace = Email::parse("grace@example.test").unwrap();
+        let unrelated = send(&codes, &grace).await.link.expect("links are on");
+        let newer = send(&codes, &ada()).await.link.expect("links are on");
+
+        // As if the newer email had been saved without seeing the earlier one.
+        db::table("email_code_challenges")
+            .filter(db::col("email").eq("ada@example.test") & db::col("link_hash").is_null())
+            .update(db::values! { link_hash: saved.as_str() })
+            .await?;
+
+        assert_eq!(codes.link_email(earlier.expose(), &sign_in).await?, None);
+        assert_eq!(common::post_link(&app, &codes, &sign_in, earlier.expose()).await, None);
+        assert_eq!(codes.link_email(newer.expose(), &sign_in).await?, Some(ada()));
+        assert_eq!(
+            common::post_link(&app, &codes, &sign_in, newer.expose()).await,
+            Some((ada(), sign_in))
+        );
+        // Another address's newer challenge doesn't close this one's, and the other way round.
+        assert_eq!(
+            common::post_link(&app, &codes, &sign_in, unrelated.expose()).await,
+            Some((grace, sign_in))
+        );
+
+        Ok(())
+    })
+    .await
+}
+
 #[laravel::test]
 async fn the_code_and_link_can_each_work_once() -> laravel::Result<()> {
     let app = configure()

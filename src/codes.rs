@@ -124,6 +124,7 @@ impl Verdict {
 #[derive(db::FromRow)]
 struct Row {
     id: i64,
+    recipient: String,
     email: String,
     code_hash: Option<String>,
     attempts: i64,
@@ -148,8 +149,20 @@ async fn claim(rows: impl db::IntoCondition) -> laravel::Result<()> {
 /// The challenge whose link has this hash, while the link is open for this purpose. The hash is
 /// of the token and the purpose, so it alone tells a link for one purpose from a link for another
 /// whatever way the database compares the `purpose` column.
-fn open_link(link_hash: &str, purpose: &Purpose, now: i64) -> db::Condition {
+fn link_is_open(link_hash: &str, purpose: &Purpose, now: i64) -> db::Condition {
     col("link_hash").eq(link_hash) & col("purpose").eq(purpose.as_str()) & col("expires_at").gt(now)
+}
+
+/// Whether a newer challenge was sent to the same address for the same purpose. Sending closes
+/// the earlier challenges it can see, and two sends at the same moment can't see each other's, so
+/// a link is also checked to be its address's newest when it is shown or redeemed.
+async fn replaced(row: &Row) -> laravel::Result<bool> {
+    let newer = db::table(TABLE)
+        .filter(col("recipient").eq(row.recipient.as_str()) & col("id").gt(row.id))
+        .count()
+        .await?;
+
+    Ok(newer > 0)
 }
 
 /// An address read back from the table, which only ever holds parsed ones.
@@ -356,7 +369,8 @@ impl EmailCodes {
     }
 
     /// Redeems a magic-link token sent for `purpose`. A link sent for another purpose is rejected
-    /// as [`Rejection::Wrong`] and stays usable where it belongs. The verdict names the address the
+    /// as [`Rejection::Wrong`] and stays usable where it belongs. So is a link that a newer email
+    /// to the address replaced: only the newest challenge's link is open. The verdict names the address the
     /// link was sent to.
     ///
     /// It takes a [`SubmittedLink`], which a handler is only given on a route registered with
@@ -383,12 +397,15 @@ impl EmailCodes {
 
             claim(col("link_hash").eq(link_hash.as_str())).await?;
             let open: Option<Row> = db::table(TABLE)
-                .filter(open_link(link_hash, purpose, now))
+                .filter(link_is_open(link_hash, purpose, now))
                 .lock_for_update()
                 .first()
                 .await?;
 
             let Some(row) = open else { return Ok(None) };
+            if replaced(&row).await? {
+                return Ok(None);
+            }
             let challenge = db::table(TABLE).filter(col("id").eq(row.id));
 
             if config.each_secret_once {
@@ -414,7 +431,7 @@ impl EmailCodes {
     }
 
     /// The address an unused, unexpired link for `purpose` was sent to, without using it up.
-    /// `None` for any other token.
+    /// `None` for any other token, and for a link that a newer email to the address replaced.
     ///
     /// For the page the email links to, as in "Sign in as ada@example.com?".
     pub async fn link_email(&self, token: &str, purpose: &Purpose) -> laravel::Result<Option<Email>> {
@@ -425,11 +442,14 @@ impl EmailCodes {
         let now = laravel::now().timestamp().as_second();
 
         let open: Option<Row> = db::table(TABLE)
-            .filter(open_link(&link_hash, purpose, now))
+            .filter(link_is_open(&link_hash, purpose, now))
             .first()
             .await?;
 
-        open.map(|row| stored_email(&row.email)).transpose()
+        match open {
+            Some(row) if !replaced(&row).await? => stored_email(&row.email).map(Some),
+            _ => Ok(None),
+        }
     }
 
     /// Deletes challenges that have expired, and returns how many.

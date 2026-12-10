@@ -14,6 +14,7 @@ What changed in each release, and what an application has to change to move to i
 - `EmailCodes::with_config` is removed. A purpose's own settings are set once, with `EmailCodeConfig::purpose`, and `issue`, `verify_code` and `verify_link` use them for that purpose.
 - `EmailCodeConfig`, `Challenge`, `Rejection` and `InsecureConfig` are `#[non_exhaustive]`.
 - The stored hash of a link covers the purpose it was sent for as well as its token.
+- `verify_link` and `link_email` take a link only from the newest challenge sent to its address for the purpose, as `verify_code` does for a code.
 - The check at startup also compares the number of possible codes with the wrong codes the limits allow one address in a day: `EMAIL_CODE_WRONG_CODES_PER_DAY`, or 24 times `EMAIL_CODE_SENDS_PER_HOUR` times `EMAIL_CODE_MAX_ATTEMPTS` when that is lower or the daily limit is off. There must be at least 1,000,000 codes for each. A refusal is `InsecureConfig::GuessableInADay`.
 
 ### Added
