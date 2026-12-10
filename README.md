@@ -124,8 +124,10 @@ pub async fn verify(codes: Inject<EmailCodes>, form: Valid<EnterCode>) -> larave
 
     match codes.verify_code(&email, &Purpose::sign_in(), &form.code).await? {
         Verdict::Accepted { email, .. } => {
-            // `email` is a `VerifiedEmail`, which only the crate makes. Find or create its
-            // account, then log them in.
+            // `email` is a `VerifiedEmail`, which only the crate makes. Look its account up by
+            // `email.as_str()` and keep the row only if `email.is_exactly(&user.email)`, since a
+            // database may return a row it only treats as equal. Then log them in, or create
+            // the account when there is none.
             Ok(Redirect::to("/dashboard"))
         }
         Verdict::Rejected(reason) => {
