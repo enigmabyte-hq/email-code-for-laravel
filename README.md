@@ -109,10 +109,9 @@ pub async fn verify(codes: Inject<EmailCodes>, form: Valid<EnterCode>) -> larave
     match codes.verify_code(&email, &Purpose::sign_in(), &form.code).await? {
         Verdict::Accepted { email, .. } => {
             // `email` is a `VerifiedEmail`, which only the crate makes. Look its account up by
-            // `email.as_str()` and pass what you found through
-            // `email.matching(found, |user| &user.email)`, which keeps the row only when its
-            // address is the same bytes, since a database may return a row it only treats as
-            // equal. Then log them in, or create the account when there is none.
+            // `email.as_str()` and keep the row only if `email.is_exactly(&user.email)`, since a
+            // database may return a row it only treats as equal. Then log them in, or create
+            // the account when there is none.
             Ok(Redirect::to("/dashboard"))
         }
         Verdict::Rejected(reason) => {
@@ -177,8 +176,6 @@ const DELETING: Purpose = Purpose::from_static("delete-account"); // a misnamed 
 codes.issue(&email, &DELETING).await?;
 ```
 
-`codes.forget(&email, &DELETING)` deletes the challenges of one address and purpose, such as when the person cancels, and returns how many it deleted.
-
 ## Configuration
 
 | Variable | Default | Meaning |
@@ -195,7 +192,6 @@ codes.issue(&email, &DELETING).await?;
 | `EMAIL_CODE_TRANSACTION_ATTEMPTS` | `5` | Times a redeem or send transaction is run if the database aborts it for a deadlock |
 | `EMAIL_CODE_JOIN_TRANSACTIONS` | `false` | Let `verify_code` run inside a transaction you opened, instead of returning an error |
 | `EMAIL_CODE_PRUNE` | `true` | Schedule `email-code:purge` hourly |
-| `EMAIL_CODE_CONNECTION` | unset | Database connection that holds `email_code_challenges`; every method and `email-code:purge` run there. Unset, they run on the default connection where you call them |
 
 Or set them in code with `config.section_mut::<EmailCodeConfig>()` in `with_config`. Whichever way, the application refuses to start unless the number of possible codes is at least 1,000,000 times `EMAIL_CODE_MAX_ATTEMPTS`.
 
@@ -248,7 +244,7 @@ Application::configure()
 
 `rules`, `limits`, `links` and `each_secret_once` can be set this way, and whatever is left unset is the application's. The check at startup covers every purpose. `EmailCodes::config()` returns the application's settings, and `.for_purpose(&DELETING)` on them gives the ones in force for a purpose.
 
-Unless `EMAIL_CODE_CONNECTION` names a connection, `EmailCodes` runs its queries on whichever connection is the default where you call it, so it follows `db::using_connection(..)`. With `EMAIL_CODE_JOIN_TRANSACTIONS=true`, `verify_code` joins a transaction you opened, and a wrong code is counted only when that transaction commits.
+`EmailCodes` runs its queries on whichever connection is the default where you call it, so it follows `db::using_connection(..)`. With `EMAIL_CODE_JOIN_TRANSACTIONS=true`, `verify_code` joins a transaction you opened, and a wrong code is counted only when that transaction commits.
 
 ## Security
 
