@@ -11,11 +11,12 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use email_code_for_laravel::{
-    Email, EmailCodeConfig, EmailCodeServiceProvider, EmailCodes, Issue, LinkRoutes, Purpose, Rejection, SubmittedLink,
-    Verdict,
+    Email, EmailCodeConfig, EmailCodeServiceProvider, EmailCodes, Issue, Limits, LinkRoutes, Purpose, Rejection,
+    SubmittedLink, Verdict,
 };
 use laravel::axum::http::Method;
 use laravel::container::Inject;
+use laravel::db;
 use laravel::foundation::ApplicationBuilder;
 use laravel::routing::Params;
 use laravel::testing::prelude::*;
@@ -119,6 +120,9 @@ pub fn seconds_now() -> i64 {
 
 const EMAILS: [&str; 2] = ["ada@example.test", "grace@example.test"];
 const PURPOSES: [&str; 2] = ["sign-in", "delete-account"];
+/// The same purposes as constants. The model's steps use these, and the link route reads its
+/// purpose from the URL when the request comes in, so both ways of naming one are played.
+const FIXED_PURPOSES: [Purpose; 2] = [Purpose::sign_in(), Purpose::from_static(PURPOSES[1])];
 
 /// An address and purpose, as indexes into the lists above.
 type Slot = (usize, usize);
@@ -137,6 +141,12 @@ pub enum Step {
     WrongCodeElsewhere(Slot),
     /// Type something that isn't shaped like a code.
     Gibberish(Slot),
+    /// Type the newest code, or one a character off, inside a database transaction that the
+    /// caller opened and then commits.
+    CodeInTransaction {
+        slot: Slot,
+        right: bool,
+    },
     /// Type the code from an earlier email.
     OlderCode(Slot),
     /// Type the newest code sent to `from`, as if it were for `at`.
@@ -179,6 +189,7 @@ pub fn steps() -> impl Strategy<Value = Vec<Step>> {
         4 => slot().prop_map(Step::WrongCode),
         2 => slot().prop_map(Step::WrongCodeElsewhere),
         1 => slot().prop_map(Step::Gibberish),
+        2 => (slot(), any::<bool>()).prop_map(|(slot, right)| Step::CodeInTransaction { slot, right }),
         1 => slot().prop_map(Step::OlderCode),
         1 => (slot(), slot()).prop_map(|(at, from)| Step::SomeoneElsesCode { at, from }),
         2 => slot().prop_map(Step::RightLink),
@@ -198,7 +209,7 @@ pub fn steps() -> impl Strategy<Value = Vec<Step>> {
 /// limiter, and `tests/package.rs` checks that they are applied. The daily wrong-code cap is
 /// usually on and low, so the steps run into it, and the model restates how the rate limiter
 /// spends and returns it. Sometimes it is off, with an hourly send limit no case reaches, since
-/// one of the two must be on.
+/// one of the two must be on. Code checks may or may not join a transaction the caller opened.
 pub fn settings() -> impl Strategy<Value = EmailCodeConfig> {
     let wrong_codes_per_day = prop_oneof![1 => Just(0_u32), 4 => 2_u32..=12];
 
@@ -208,20 +219,30 @@ pub fn settings() -> impl Strategy<Value = EmailCodeConfig> {
         any::<bool>(),
         any::<bool>(),
         wrong_codes_per_day,
+        any::<bool>(),
     )
         .prop_map(
-            |(max_attempts, ttl, links, each_secret_once, wrong_codes_per_day)| EmailCodeConfig {
-                code_length: 6,
-                alphabet: email_code_for_laravel::DEFAULT_ALPHABET.to_owned(),
-                ttl,
-                max_attempts,
-                links,
-                each_secret_once,
-                send_cooldown: 0,
-                sends_per_hour: if wrong_codes_per_day == 0 { 1_000 } else { 0 },
-                wrong_codes_per_day,
-                transaction_attempts: 5,
-                prune: true,
+            |(max_attempts, ttl, links, each_secret_once, wrong_codes_per_day, join_transactions)| {
+                EmailCodeConfig {
+                    code_length: 6,
+                    alphabet: email_code_for_laravel::DEFAULT_ALPHABET.to_owned(),
+                    max_attempts,
+                    links,
+                    each_secret_once,
+                    transaction_attempts: 5,
+                    join_transactions,
+                    prune: true,
+                    ..EmailCodeConfig::default()
+                }
+                .with_limits(
+                    Limits {
+                        ttl,
+                        send_cooldown: 0,
+                        sends_per_hour: if wrong_codes_per_day == 0 { 1_000 } else { 0 },
+                        wrong_codes_per_day,
+                    }
+                    .checked(),
+                )
             },
         )
 }
@@ -240,6 +261,8 @@ enum Outcome {
     Refused,
     /// The page with the button, naming the address of this slot when the link was open.
     Showed(Option<usize>),
+    /// The code was not looked at, and the caller got an error.
+    NotChecked,
 }
 
 /// The newest challenge for a slot, as the model understands it.
@@ -426,10 +449,7 @@ impl Model {
 }
 
 fn address(slot: Slot) -> (Email, Purpose) {
-    (
-        Email::parse(EMAILS[slot.0]).unwrap(),
-        Purpose::new(PURPOSES[slot.1]).unwrap(),
-    )
+    (Email::parse(EMAILS[slot.0]).unwrap(), FIXED_PURPOSES[slot.1].clone())
 }
 
 /// A code one character away from `code`, or a fixed code when there is none to be near.
@@ -455,6 +475,15 @@ fn answered(status: u16, body: &str) -> Result<Outcome, String> {
         ))),
         (200, ["rejected", "Wrong"]) => Ok(Outcome::Rejected(Rejection::Wrong)),
         _ => Err(format!("the link route answered {status}: {body}")),
+    }
+}
+
+/// The address and purpose a verdict accepted, or `None` for a rejection. A test can't build an
+/// accepted verdict to compare with, because only the crate makes a `VerifiedEmail`.
+pub fn accepted(verdict: Verdict) -> Option<(Email, Purpose)> {
+    match verdict {
+        Verdict::Accepted { email, purpose } => Some((email.into_email(), purpose)),
+        Verdict::Rejected(_) => None,
     }
 }
 
@@ -563,6 +592,24 @@ pub async fn play(app: &Application, codes: &EmailCodes, steps: &[Step]) -> Resu
             Step::WrongCodeElsewhere(slot) => {
                 let typed = near_miss(model.newest_code(*slot).as_deref(), &settings);
                 typed_code_into(&elsewhere, &mut model, *slot, typed).await?
+            }
+            Step::CodeInTransaction { slot, right } => {
+                let newest = model.newest_code(*slot);
+                let typed = if *right {
+                    newest.map_or("AAAAAA".to_owned(), |code| code.to_lowercase())
+                } else {
+                    near_miss(newest.as_deref(), &settings)
+                };
+                let (email, purpose) = address(*slot);
+                let checked = db::transaction(async |_| codes.verify_code(&email, &purpose, &typed).await).await;
+
+                if settings.join_transactions {
+                    let actual = verdict(checked.map_err(failed)?);
+                    (model.type_code(*slot, now, now_exactly, &typed), actual)
+                } else {
+                    // The model is left alone: a check that was refused must count nothing.
+                    (Outcome::NotChecked, checked.map_or(Outcome::NotChecked, verdict))
+                }
             }
             Step::Gibberish(slot) => typed_code(&mut model, *slot, "not a code!".to_owned()).await?,
             Step::OlderCode(slot) => {

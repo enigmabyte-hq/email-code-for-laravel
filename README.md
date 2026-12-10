@@ -32,7 +32,7 @@ Your application keeps the parts that are specific to it: the pages, the email, 
 
 ## Security design
 
-This is what the crate is designed to do. It is not a guarantee: the crate has not had an independent security audit, it is version 0.1, and how safe sign-in is in your application also depends on the parts that stay yours. If you find a case where it doesn't do what is described here, please report it as [SECURITY.md](SECURITY.md) says.
+This is what the crate is designed to do. It is not a guarantee: the crate has not had an independent security audit, it is an early beta, and how safe sign-in is in your application also depends on the parts that stay yours. If you find a case where it doesn't do what is described here, please report it as [SECURITY.md](SECURITY.md) says.
 
 - **Store only hashes.** The database is meant to hold an HMAC-SHA-256 of each code and link token, under a key derived from `APP_KEY`, and never the code or token itself. The aim is that a copy of the database without `APP_KEY` is not enough to recover a code or check a guess. Hashes are cleared when the code is used, replaced or locked out.
 - **Make codes hard to guess.** By default a code is 6 characters from 31 (no `0`/`O` or `1`/`I`/`L`), valid for 15 minutes, and burned after 5 wrong tries, which gives a guesser roughly 1 chance in 177 million per challenge. The application refuses to boot with settings that would give a guesser better than 1 in a million per challenge, so a 6-digit numeric code is rejected, with the length that would pass. Across challenges, one address gets 25 wrong codes a day by default, counted in Laravel's rate limiter. Past that, codes for the address are refused, right or wrong, and no new ones are sent until the allowance comes back (one wrong code's worth about every hour). Someone who knows an address can use that up with 25 wrong guesses and keep its owner out for the day, so rate-limit by IP address too.
@@ -40,7 +40,7 @@ This is what the crate is designed to do. It is not a guarantee: the crate has n
 - **Single use.** Redeeming happens under the same lock, so that of two requests with the same code, one should win. A new email closes the previous one.
 - **Bind to the address and purpose.** A code is meant to work only for the email it was sent to and the purpose it was issued for (sign-in, account deletion, and so on).
 - **Limit sends.** By default one address can be sent a new code 30 seconds after the last one, and about 5 an hour. This uses Laravel's rate limiter, so it lives in your cache store and is only as reliable as that store. The limits count requests for an address, whoever makes them, so they can also be used against that address: see [Locking someone out](#locking-someone-out).
-- **Addresses in one form.** `Email::parse` lowercases the address, writes an international domain in its ASCII `xn--` form (as the mailer does), and refuses local parts with anything but ASCII letters, digits and ``!#$%&'*+/=?^_`{|}~-``. Rows are found by a keyed hash of the address and purpose, not by comparing the address as text. If your users table is on MySQL or MariaDB, whose default collations ignore accents, give its email column a binary collation (`table.string("email").collation("utf8mb4_bin")`).
+- **Addresses in one form.** `Email::parse` lowercases the address, writes an international domain in its ASCII `xn--` form (as the mailer does), and refuses local parts with anything but ASCII letters, digits and ``!#$%&'*+/=?^_`{|}~-``. Rows are found by a keyed hash of the address and purpose, not by comparing the address as text. If your users table is on MySQL or MariaDB, whose default collations ignore accents, give its email column a binary collation (`table.string("email").collation("utf8mb4_bin")`). On any database, `email.is_exactly(&user.email)` says whether the row a lookup returned holds this address byte for byte.
 - **One answer for every failure.** `Verdict::Rejected` carries the reason for your logs; `Rejection::MESSAGE` is one message to show the person whatever the reason was. The crate does not try to make the timing of different failures identical.
 - **Careful handling of secrets.** Hashes are compared in constant time, codes and tokens come from operating-system randomness through Laravel's `str::random` with every character equally likely, secrets are redacted from `Debug` output and zeroed when dropped on a best-effort basis, and `unsafe` code is forbidden crate-wide.
 - **Magic links.** A link token is 43 random characters (about 256 bits) and is redeemed only when you call `verify_link`. That takes a `SubmittedLink`, which a handler is only given on a `POST` route the crate registers, so redeeming from a `GET` doesn't compile. See [Magic links](#magic-links).
@@ -124,7 +124,10 @@ pub async fn verify(codes: Inject<EmailCodes>, form: Valid<EnterCode>) -> larave
 
     match codes.verify_code(&email, &Purpose::sign_in(), &form.code).await? {
         Verdict::Accepted { email, .. } => {
-            // The person controls `email`. Find or create its account, then log them in.
+            // `email` is a `VerifiedEmail`, which only the crate makes. Look its account up by
+            // `email.as_str()` and keep the row only if `email.is_exactly(&user.email)`, since a
+            // database may return a row it only treats as equal. Then log them in, or create
+            // the account when there is none.
             Ok(Redirect::to("/dashboard"))
         }
         Verdict::Rejected(reason) => {
@@ -134,6 +137,10 @@ pub async fn verify(codes: Inject<EmailCodes>, form: Valid<EnterCode>) -> larave
     }
 }
 ```
+
+Call `verify_code` outside any database transaction of your own. Inside one, such as a `db::transaction` closure or a middleware that wraps the request in a transaction, it returns an error and checks nothing. [Configuration](#configuration) says how to change that.
+
+`email` in an accepted verdict is a `VerifiedEmail`, a type only `verify_code` and `verify_link` make. If the function that signs a person in takes a `&VerifiedEmail`, it can't be called with an address that was only typed into a form.
 
 ## Magic links
 
@@ -187,9 +194,12 @@ Because the token is in the URL, set `Referrer-Policy: no-referrer` (or `same-or
 Use a purpose of your own to confirm something sensitive by email. A code issued for one purpose is designed not to be accepted for another:
 
 ```rust
-let deleting = Purpose::new("delete-account")?;
-codes.issue(&email, &deleting).await?;
+const DELETING: Purpose = Purpose::from_static("delete-account"); // a misnamed purpose here is a compile error
+
+codes.issue(&email, &DELETING).await?;
 ```
+
+`Purpose::new(..)` makes one from a name that is only known when the application runs.
 
 ## Configuration
 
@@ -205,6 +215,7 @@ codes.issue(&email, &deleting).await?;
 | `EMAIL_CODE_SENDS_PER_HOUR` | `5` | Sends to one address per hour (`0` turns it off) |
 | `EMAIL_CODE_WRONG_CODES_PER_DAY` | `25` | Wrong codes one address may get per day across all its challenges (`0` turns it off; it and `EMAIL_CODE_SENDS_PER_HOUR` can't both be `0`) |
 | `EMAIL_CODE_TRANSACTION_ATTEMPTS` | `5` | Times a redeem or send transaction is run if the database aborts it for a deadlock |
+| `EMAIL_CODE_JOIN_TRANSACTIONS` | `false` | Let `verify_code` run inside a transaction you opened, instead of returning an error |
 | `EMAIL_CODE_PRUNE` | `true` | Schedule `email-code:purge` hourly |
 
 Or set them in code with `config.section_mut::<EmailCodeConfig>()` in `with_config`. Whichever way, the boot check applies: codes must give a guesser no better than 1 chance in 1,000,000 across all allowed attempts, and that floor is not configurable.
@@ -228,9 +239,24 @@ Application::configure()
     })
 ```
 
+`Limits` does the same for the time to live, the send limits and the daily wrong-code limit:
+
+```rust
+use email_code_for_laravel::Limits;
+
+const LIMITS: Limits = Limits {
+    ttl: 300,
+    wrong_codes_per_day: 10,
+    ..Limits::DEFAULT
+}
+.checked(); // turning both the hourly and the daily limit off here would be a compile error
+
+// settings.clone().with_rules(RULES).with_limits(LIMITS)
+```
+
 `EmailCodes::config()` returns the settings in force, and `EmailCodes::with_config(..)` gives the same service under other settings for one purpose.
 
-`EmailCodes` runs its queries on whichever connection is the default where you call it, so it joins your transaction and follows `db::using_connection(..)`. Don't roll that transaction back after a rejection, or the wrong attempt it counted is forgotten.
+`EmailCodes` runs its queries on whichever connection is the default where you call it, so it follows `db::using_connection(..)`. Call `verify_code` outside a database transaction of your own: inside one it returns an error and checks nothing. If your application wraps every request in a transaction that still commits after a rejected code, set `EMAIL_CODE_JOIN_TRANSACTIONS=true` and the check joins it. A wrong code is then counted only when that transaction commits.
 
 ## What you still need to do
 

@@ -8,7 +8,7 @@ use laravel::rate_limit::{self, Limit, TooManyAttempts};
 use laravel::time::Timestamp;
 
 use crate::config::{EmailCodeConfig, InsecureConfig};
-use crate::identity::{Email, Purpose};
+use crate::identity::{Email, Purpose, VerifiedEmail};
 use crate::link::SubmittedLink;
 use crate::secret::{Code, Hasher, LinkToken};
 
@@ -27,7 +27,21 @@ pub struct Challenge {
 }
 
 /// What came of asking for a challenge.
+///
+/// Dropping it without looking fails to compile under `deny(unused_must_use)`, and warns
+/// otherwise:
+///
+/// ```compile_fail
+/// #![deny(unused_must_use)]
+/// use email_code_for_laravel::{Email, EmailCodes, Purpose};
+///
+/// async fn send(codes: &EmailCodes, email: &Email) -> laravel::Result<()> {
+///     codes.issue(email, &Purpose::sign_in()).await?;
+///     Ok(())
+/// }
+/// ```
 #[derive(Debug)]
+#[must_use = "a challenge that was sent holds the code to email, and a throttled one says how long to wait"]
 pub enum Issue {
     /// It was saved. Send it.
     Sent(Challenge),
@@ -59,12 +73,37 @@ impl Rejection {
 }
 
 /// Whether a code or link was accepted.
+///
+/// Dropping it without looking fails to compile under `deny(unused_must_use)`, and warns
+/// otherwise:
+///
+/// ```compile_fail
+/// #![deny(unused_must_use)]
+/// use email_code_for_laravel::{Email, EmailCodes, Purpose};
+///
+/// async fn verify(codes: &EmailCodes, email: &Email, typed: &str) -> laravel::Result<()> {
+///     codes.verify_code(email, &Purpose::sign_in(), typed).await?;
+///     Ok(())
+/// }
+/// ```
+///
+/// The same function compiles once it looks at the verdict:
+///
+/// ```
+/// #![deny(unused_must_use)]
+/// use email_code_for_laravel::{Email, EmailCodes, Purpose};
+///
+/// async fn verify(codes: &EmailCodes, email: &Email, typed: &str) -> laravel::Result<bool> {
+///     Ok(codes.verify_code(email, &Purpose::sign_in(), typed).await?.is_accepted())
+/// }
+/// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[must_use = "the verdict says whether the code or link was accepted"]
 pub enum Verdict {
     /// It was, and can't be used again. The address and purpose are the ones it was issued for.
     Accepted {
-        /// The proven address.
-        email: Email,
+        /// The address the code or link was sent to.
+        email: VerifiedEmail,
         /// What the challenge allows.
         purpose: Purpose,
     },
@@ -114,11 +153,22 @@ fn stored_email(email: &str) -> laravel::Result<Email> {
     Email::parse(email).map_err(|_| laravel::abort_with(500, format!("{TABLE} holds an unusable email")))
 }
 
+/// The error for a code checked inside a transaction the caller opened, when the settings don't
+/// allow it.
+fn inside_a_transaction() -> laravel::Error {
+    laravel::abort_with(
+        500,
+        "email-code-for-laravel: verify_code was called inside a database transaction. Call it outside the \
+         transaction, or set EMAIL_CODE_JOIN_TRANSACTIONS=true if the transaction always commits after a \
+         rejected code.",
+    )
+}
+
 /// Issues and redeems challenges in the application's database, on the application's clock.
 ///
-/// Queries run on whichever connection is the default where you call a method, and join a
-/// transaction that is open there. Don't roll that transaction back after a rejection: the wrong
-/// attempt it counted would be forgotten.
+/// Queries run on whichever connection is the default where you call a method. Sending and links
+/// join a transaction that is open there. [`verify_code`](Self::verify_code) returns an error
+/// inside one, unless [`join_transactions`](EmailCodeConfig::join_transactions) is on.
 #[derive(Clone, Debug)]
 pub struct EmailCodes {
     config: EmailCodeConfig,
@@ -205,6 +255,14 @@ impl EmailCodes {
     ///
     /// The newest challenge is locked while it is checked, so racing guesses are counted one at a
     /// time and can't get more tries than allowed, and a code can't be redeemed twice.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error, and checks nothing, when it is called inside a database transaction the
+    /// caller opened, such as in a `db::transaction` closure. Call it outside the transaction, or
+    /// turn on [`join_transactions`](EmailCodeConfig::join_transactions)
+    /// (`EMAIL_CODE_JOIN_TRANSACTIONS=true`) if that transaction always commits after a rejected
+    /// code. Also fails when the database or the cache store does.
     pub async fn verify_code(&self, email: &Email, purpose: &Purpose, input: &str) -> laravel::Result<Verdict> {
         let now = laravel::now().timestamp().as_second();
         let typed = Code::from_input(input, &self.config);
@@ -213,13 +271,17 @@ impl EmailCodes {
         let recipient = self.hasher.recipient(email, purpose);
 
         let wrong_codes = self.wrong_codes(&recipient);
-        if let Some((key, limit)) = &wrong_codes
-            && rate_limit::check(key, *limit).await?.is_err()
-        {
-            return Ok(Verdict::Rejected(Rejection::LockedOut));
-        }
 
-        let rejection = db::transaction_with_attempts(self.config.transaction_attempts, async |_| {
+        let rejection = db::transaction_with_attempts(self.config.transaction_attempts, async |tx| {
+            if tx.level() > 1 && !self.config.join_transactions {
+                return Err(inside_a_transaction());
+            }
+            if let Some((key, limit)) = &wrong_codes
+                && rate_limit::check(key, *limit).await?.is_err()
+            {
+                return Ok(Some(Rejection::LockedOut));
+            }
+
             claim(col("recipient").eq(recipient.as_str())).await?;
             let newest: Option<Row> = db::table(TABLE)
                 .filter(col("recipient").eq(recipient.as_str()))
@@ -288,7 +350,7 @@ impl EmailCodes {
         Ok(match rejection {
             Some(rejection) => Verdict::Rejected(rejection),
             None => Verdict::Accepted {
-                email: email.clone(),
+                email: VerifiedEmail::new(email.clone()),
                 purpose: purpose.clone(),
             },
         })
@@ -337,7 +399,7 @@ impl EmailCodes {
         };
 
         Ok(Verdict::Accepted {
-            email: stored_email(&email)?,
+            email: VerifiedEmail::new(stored_email(&email)?),
             purpose: purpose.clone(),
         })
     }
