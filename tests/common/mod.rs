@@ -16,6 +16,7 @@ use email_code_for_laravel::{
 };
 use laravel::axum::http::Method;
 use laravel::container::Inject;
+use laravel::db;
 use laravel::foundation::ApplicationBuilder;
 use laravel::routing::Params;
 use laravel::testing::prelude::*;
@@ -137,6 +138,12 @@ pub enum Step {
     WrongCodeElsewhere(Slot),
     /// Type something that isn't shaped like a code.
     Gibberish(Slot),
+    /// Type the newest code, or one a character off, inside a database transaction that the
+    /// caller opened and then commits.
+    CodeInTransaction {
+        slot: Slot,
+        right: bool,
+    },
     /// Type the code from an earlier email.
     OlderCode(Slot),
     /// Type the newest code sent to `from`, as if it were for `at`.
@@ -179,6 +186,7 @@ pub fn steps() -> impl Strategy<Value = Vec<Step>> {
         4 => slot().prop_map(Step::WrongCode),
         2 => slot().prop_map(Step::WrongCodeElsewhere),
         1 => slot().prop_map(Step::Gibberish),
+        2 => (slot(), any::<bool>()).prop_map(|(slot, right)| Step::CodeInTransaction { slot, right }),
         1 => slot().prop_map(Step::OlderCode),
         1 => (slot(), slot()).prop_map(|(at, from)| Step::SomeoneElsesCode { at, from }),
         2 => slot().prop_map(Step::RightLink),
@@ -198,7 +206,7 @@ pub fn steps() -> impl Strategy<Value = Vec<Step>> {
 /// limiter, and `tests/package.rs` checks that they are applied. The daily wrong-code cap is
 /// usually on and low, so the steps run into it, and the model restates how the rate limiter
 /// spends and returns it. Sometimes it is off, with an hourly send limit no case reaches, since
-/// one of the two must be on.
+/// one of the two must be on. Code checks may or may not join a transaction the caller opened.
 pub fn settings() -> impl Strategy<Value = EmailCodeConfig> {
     let wrong_codes_per_day = prop_oneof![1 => Just(0_u32), 4 => 2_u32..=12];
 
@@ -208,9 +216,10 @@ pub fn settings() -> impl Strategy<Value = EmailCodeConfig> {
         any::<bool>(),
         any::<bool>(),
         wrong_codes_per_day,
+        any::<bool>(),
     )
         .prop_map(
-            |(max_attempts, ttl, links, each_secret_once, wrong_codes_per_day)| EmailCodeConfig {
+            |(max_attempts, ttl, links, each_secret_once, wrong_codes_per_day, join_transactions)| EmailCodeConfig {
                 code_length: 6,
                 alphabet: email_code_for_laravel::DEFAULT_ALPHABET.to_owned(),
                 ttl,
@@ -221,6 +230,7 @@ pub fn settings() -> impl Strategy<Value = EmailCodeConfig> {
                 sends_per_hour: if wrong_codes_per_day == 0 { 1_000 } else { 0 },
                 wrong_codes_per_day,
                 transaction_attempts: 5,
+                join_transactions,
                 prune: true,
             },
         )
@@ -240,6 +250,8 @@ enum Outcome {
     Refused,
     /// The page with the button, naming the address of this slot when the link was open.
     Showed(Option<usize>),
+    /// The code was not looked at, and the caller got an error.
+    NotChecked,
 }
 
 /// The newest challenge for a slot, as the model understands it.
@@ -563,6 +575,24 @@ pub async fn play(app: &Application, codes: &EmailCodes, steps: &[Step]) -> Resu
             Step::WrongCodeElsewhere(slot) => {
                 let typed = near_miss(model.newest_code(*slot).as_deref(), &settings);
                 typed_code_into(&elsewhere, &mut model, *slot, typed).await?
+            }
+            Step::CodeInTransaction { slot, right } => {
+                let newest = model.newest_code(*slot);
+                let typed = if *right {
+                    newest.map_or("AAAAAA".to_owned(), |code| code.to_lowercase())
+                } else {
+                    near_miss(newest.as_deref(), &settings)
+                };
+                let (email, purpose) = address(*slot);
+                let checked = db::transaction(async |_| codes.verify_code(&email, &purpose, &typed).await).await;
+
+                if settings.join_transactions {
+                    let actual = verdict(checked.map_err(failed)?);
+                    (model.type_code(*slot, now, now_exactly, &typed), actual)
+                } else {
+                    // The model is left alone: a check that was refused must count nothing.
+                    (Outcome::NotChecked, checked.map_or(Outcome::NotChecked, verdict))
+                }
             }
             Step::Gibberish(slot) => typed_code(&mut model, *slot, "not a code!".to_owned()).await?,
             Step::OlderCode(slot) => {

@@ -14,6 +14,8 @@ pub const MINIMUM_SAFETY_FACTOR: u128 = 1_000_000;
 pub const MAXIMUM_TTL: u32 = 86_400;
 
 /// The package's settings, read from the environment. Override any of them in `with_config`.
+// Each switch is its own environment variable.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Clone, Debug, PartialEq, Eq, Section)]
 pub struct EmailCodeConfig {
     /// Characters in a code.
@@ -51,6 +53,11 @@ pub struct EmailCodeConfig {
     /// a deadlock between racing requests. Each run starts over, so nothing is counted twice.
     #[env("EMAIL_CODE_TRANSACTION_ATTEMPTS", default = 5)]
     pub transaction_attempts: u32,
+    /// Whether a code may be checked inside a database transaction the caller opened. Off, such a
+    /// check is refused with an error. On, the check joins the caller's transaction, and a wrong
+    /// code is counted only if that transaction commits.
+    #[env("EMAIL_CODE_JOIN_TRANSACTIONS", default = false)]
+    pub join_transactions: bool,
     /// Whether the scheduler deletes expired challenges every hour.
     #[env("EMAIL_CODE_PRUNE", default = true)]
     pub prune: bool,

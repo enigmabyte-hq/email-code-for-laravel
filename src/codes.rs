@@ -114,11 +114,22 @@ fn stored_email(email: &str) -> laravel::Result<Email> {
     Email::parse(email).map_err(|_| laravel::abort_with(500, format!("{TABLE} holds an unusable email")))
 }
 
+/// The error for a code checked inside a transaction the caller opened, when the settings don't
+/// allow it.
+fn inside_a_transaction() -> laravel::Error {
+    laravel::abort_with(
+        500,
+        "email-code-for-laravel: verify_code was called inside a database transaction. Call it outside the \
+         transaction, or set EMAIL_CODE_JOIN_TRANSACTIONS=true if the transaction always commits after a \
+         rejected code.",
+    )
+}
+
 /// Issues and redeems challenges in the application's database, on the application's clock.
 ///
-/// Queries run on whichever connection is the default where you call a method, and join a
-/// transaction that is open there. Don't roll that transaction back after a rejection: the wrong
-/// attempt it counted would be forgotten.
+/// Queries run on whichever connection is the default where you call a method. Sending and links
+/// join a transaction that is open there. [`verify_code`](Self::verify_code) returns an error
+/// inside one, unless [`join_transactions`](EmailCodeConfig::join_transactions) is on.
 #[derive(Clone, Debug)]
 pub struct EmailCodes {
     config: EmailCodeConfig,
@@ -213,13 +224,17 @@ impl EmailCodes {
         let recipient = self.hasher.recipient(email, purpose);
 
         let wrong_codes = self.wrong_codes(&recipient);
-        if let Some((key, limit)) = &wrong_codes
-            && rate_limit::check(key, *limit).await?.is_err()
-        {
-            return Ok(Verdict::Rejected(Rejection::LockedOut));
-        }
 
-        let rejection = db::transaction_with_attempts(self.config.transaction_attempts, async |_| {
+        let rejection = db::transaction_with_attempts(self.config.transaction_attempts, async |tx| {
+            if tx.level() > 1 && !self.config.join_transactions {
+                return Err(inside_a_transaction());
+            }
+            if let Some((key, limit)) = &wrong_codes
+                && rate_limit::check(key, *limit).await?.is_err()
+            {
+                return Ok(Some(Rejection::LockedOut));
+            }
+
             claim(col("recipient").eq(recipient.as_str())).await?;
             let newest: Option<Row> = db::table(TABLE)
                 .filter(col("recipient").eq(recipient.as_str()))

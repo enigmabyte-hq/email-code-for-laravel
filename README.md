@@ -205,6 +205,7 @@ codes.issue(&email, &deleting).await?;
 | `EMAIL_CODE_SENDS_PER_HOUR` | `5` | Sends to one address per hour (`0` turns it off) |
 | `EMAIL_CODE_WRONG_CODES_PER_DAY` | `25` | Wrong codes one address may get per day across all its challenges (`0` turns it off; it and `EMAIL_CODE_SENDS_PER_HOUR` can't both be `0`) |
 | `EMAIL_CODE_TRANSACTION_ATTEMPTS` | `5` | Times a redeem or send transaction is run if the database aborts it for a deadlock |
+| `EMAIL_CODE_JOIN_TRANSACTIONS` | `false` | Let `verify_code` run inside a transaction you opened, instead of returning an error |
 | `EMAIL_CODE_PRUNE` | `true` | Schedule `email-code:purge` hourly |
 
 Or set them in code with `config.section_mut::<EmailCodeConfig>()` in `with_config`. Whichever way, the boot check applies: codes must give a guesser no better than 1 chance in 1,000,000 across all allowed attempts, and that floor is not configurable.
@@ -230,7 +231,7 @@ Application::configure()
 
 `EmailCodes::config()` returns the settings in force, and `EmailCodes::with_config(..)` gives the same service under other settings for one purpose.
 
-`EmailCodes` runs its queries on whichever connection is the default where you call it, so it joins your transaction and follows `db::using_connection(..)`. Don't roll that transaction back after a rejection, or the wrong attempt it counted is forgotten.
+`EmailCodes` runs its queries on whichever connection is the default where you call it, so it follows `db::using_connection(..)`. Call `verify_code` outside a database transaction of your own: inside one it returns an error and checks nothing. If your application wraps every request in a transaction that still commits after a rejected code, set `EMAIL_CODE_JOIN_TRANSACTIONS=true` and the check joins it. A wrong code is then counted only when that transaction commits.
 
 ## What you still need to do
 
