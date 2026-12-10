@@ -232,6 +232,21 @@ Application::configure()
     })
 ```
 
+`Limits` does the same for the time to live, the send limits and the daily wrong-code limit:
+
+```rust
+use email_code_for_laravel::Limits;
+
+const LIMITS: Limits = Limits {
+    ttl: 300,
+    wrong_codes_per_day: 10,
+    ..Limits::DEFAULT
+}
+.checked(); // turning both the hourly and the daily limit off here would be a compile error
+
+// settings.clone().with_rules(RULES).with_limits(LIMITS)
+```
+
 `EmailCodes::config()` returns the settings in force, and `EmailCodes::with_config(..)` gives the same service under other settings for one purpose.
 
 `EmailCodes` runs its queries on whichever connection is the default where you call it, so it follows `db::using_connection(..)`. Call `verify_code` outside a database transaction of your own: inside one it returns an error and checks nothing. If your application wraps every request in a transaction that still commits after a rejected code, set `EMAIL_CODE_JOIN_TRANSACTIONS=true` and the check joins it. A wrong code is then counted only when that transaction commits.

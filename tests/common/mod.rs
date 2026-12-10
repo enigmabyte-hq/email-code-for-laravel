@@ -11,8 +11,8 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use email_code_for_laravel::{
-    Email, EmailCodeConfig, EmailCodeServiceProvider, EmailCodes, Issue, LinkRoutes, Purpose, Rejection, SubmittedLink,
-    Verdict,
+    Email, EmailCodeConfig, EmailCodeServiceProvider, EmailCodes, Issue, Limits, LinkRoutes, Purpose, Rejection,
+    SubmittedLink, Verdict,
 };
 use laravel::axum::http::Method;
 use laravel::container::Inject;
@@ -222,19 +222,27 @@ pub fn settings() -> impl Strategy<Value = EmailCodeConfig> {
         any::<bool>(),
     )
         .prop_map(
-            |(max_attempts, ttl, links, each_secret_once, wrong_codes_per_day, join_transactions)| EmailCodeConfig {
-                code_length: 6,
-                alphabet: email_code_for_laravel::DEFAULT_ALPHABET.to_owned(),
-                ttl,
-                max_attempts,
-                links,
-                each_secret_once,
-                send_cooldown: 0,
-                sends_per_hour: if wrong_codes_per_day == 0 { 1_000 } else { 0 },
-                wrong_codes_per_day,
-                transaction_attempts: 5,
-                join_transactions,
-                prune: true,
+            |(max_attempts, ttl, links, each_secret_once, wrong_codes_per_day, join_transactions)| {
+                EmailCodeConfig {
+                    code_length: 6,
+                    alphabet: email_code_for_laravel::DEFAULT_ALPHABET.to_owned(),
+                    max_attempts,
+                    links,
+                    each_secret_once,
+                    transaction_attempts: 5,
+                    join_transactions,
+                    prune: true,
+                    ..EmailCodeConfig::default()
+                }
+                .with_limits(
+                    Limits {
+                        ttl,
+                        send_cooldown: 0,
+                        sends_per_hour: if wrong_codes_per_day == 0 { 1_000 } else { 0 },
+                        wrong_codes_per_day,
+                    }
+                    .checked(),
+                )
             },
         )
 }
