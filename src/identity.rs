@@ -60,6 +60,98 @@ impl fmt::Display for Email {
     }
 }
 
+/// An address whose owner redeemed a code or link sent to it. Only
+/// [`verify_code`](crate::EmailCodes::verify_code) and
+/// [`verify_link`](crate::EmailCodes::verify_link) make one, inside
+/// [`Verdict::Accepted`](crate::Verdict::Accepted).
+///
+/// Take it as the argument of the function that signs a person in, and that function can only be
+/// called with an address that was checked:
+///
+/// ```
+/// use email_code_for_laravel::{Email, EmailCodes, Purpose, Verdict, VerifiedEmail};
+///
+/// async fn sign_in(email: &VerifiedEmail) -> laravel::Result<()> {
+///     // Find or create the account for `email.as_str()` and start the session.
+///     Ok(())
+/// }
+///
+/// async fn verify(codes: &EmailCodes, email: &Email, typed: &str) -> laravel::Result<()> {
+///     if let Verdict::Accepted { email, .. } = codes.verify_code(email, &Purpose::sign_in(), typed).await? {
+///         sign_in(&email).await?;
+///     }
+///     Ok(())
+/// }
+/// ```
+///
+/// An address that was only parsed is not accepted there:
+///
+/// ```compile_fail,E0308
+/// use email_code_for_laravel::{Email, VerifiedEmail};
+///
+/// async fn sign_in(email: &VerifiedEmail) -> laravel::Result<()> {
+///     Ok(())
+/// }
+///
+/// async fn verify(email: &Email) -> laravel::Result<()> {
+///     sign_in(email).await
+/// }
+/// ```
+///
+/// And an application can't make one from an address itself:
+///
+/// ```compile_fail,E0423
+/// use email_code_for_laravel::{Email, VerifiedEmail};
+///
+/// fn verified(email: Email) -> VerifiedEmail {
+///     VerifiedEmail(email)
+/// }
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct VerifiedEmail(Email);
+
+impl VerifiedEmail {
+    pub(crate) fn new(email: Email) -> Self {
+        Self(email)
+    }
+
+    /// The normalised address.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+
+    /// The address.
+    #[must_use]
+    pub fn email(&self) -> &Email {
+        &self.0
+    }
+
+    /// The address, without the record that it was verified.
+    #[must_use]
+    pub fn into_email(self) -> Email {
+        self.0
+    }
+}
+
+impl fmt::Display for VerifiedEmail {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl PartialEq<Email> for VerifiedEmail {
+    fn eq(&self, other: &Email) -> bool {
+        self.0 == *other
+    }
+}
+
+impl PartialEq<VerifiedEmail> for Email {
+    fn eq(&self, other: &VerifiedEmail) -> bool {
+        *self == other.0
+    }
+}
+
 /// What redeeming a challenge allows, such as signing in or confirming an account deletion. A code
 /// sent for one purpose is never accepted for another.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]

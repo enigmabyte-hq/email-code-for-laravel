@@ -43,13 +43,7 @@ async fn a_code_signs_in_once_and_only_its_hash_is_stored(app: Application) -> l
 
     let typed = format!(" {} ", challenge.code.expose().to_lowercase());
     let verdict = codes.verify_code(&ada(), &sign_in, &typed).await?;
-    assert_eq!(
-        verdict,
-        Verdict::Accepted {
-            email: ada(),
-            purpose: sign_in.clone()
-        }
-    );
+    assert_eq!(common::accepted(verdict), Some((ada(), sign_in.clone())));
 
     assert_eq!(
         codes.verify_code(&ada(), &sign_in, &typed).await?,
@@ -211,13 +205,7 @@ async fn a_link_signs_in_once_and_closes_the_code() -> laravel::Result<()> {
         let verdict = codes
             .verify_link(&SubmittedLink::deliberate(link.expose()), &Purpose::sign_in())
             .await?;
-        assert_eq!(
-            verdict,
-            Verdict::Accepted {
-                email: ada(),
-                purpose: Purpose::sign_in()
-            }
-        );
+        assert_eq!(common::accepted(verdict), Some((ada(), Purpose::sign_in())));
 
         assert_eq!(
             codes

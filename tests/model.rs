@@ -5,7 +5,9 @@
 
 mod common;
 
-use email_code_for_laravel::{Challenge, Email, EmailCodes, Issue, Purpose, Rejection, SubmittedLink, Verdict};
+use email_code_for_laravel::{
+    Challenge, Email, EmailCodes, Issue, Purpose, Rejection, SubmittedLink, Verdict, VerifiedEmail,
+};
 use laravel::db::{self, values};
 use laravel::foundation::ApplicationBuilder;
 use proptest::prelude::*;
@@ -141,13 +143,7 @@ async fn look_alike_addresses_never_share_a_challenge() {
                 "{first} and {second}"
             );
             let verdict = codes.verify_code(&first, &sign_in, code).await.unwrap();
-            assert_eq!(
-                verdict,
-                Verdict::Accepted {
-                    email: first.clone(),
-                    purpose: sign_in.clone()
-                }
-            );
+            assert_eq!(common::accepted(verdict), Some((first.clone(), sign_in.clone())));
         }
 
         assert!(
@@ -226,6 +222,16 @@ async fn parsed_addresses_find_only_their_own_user() {
     .await;
 }
 
+/// A verified address reads as the address it was checked for, however it is asked.
+fn verified_is(verified: &VerifiedEmail, email: &Email) {
+    assert_eq!(verified, email);
+    assert_eq!(email, verified);
+    assert_eq!(verified.email(), email);
+    assert_eq!(verified.as_str(), email.as_str());
+    assert_eq!(verified.to_string(), email.to_string());
+    assert_eq!(verified.clone().into_email(), *email);
+}
+
 /// What goes into the table comes back unchanged on every database: addresses of any length with
 /// domains in any script, and expiry times anywhere a clock could be.
 #[laravel::test]
@@ -260,7 +266,24 @@ async fn links_return_the_exact_address_and_purpose_on_every_database() {
                 .verify_link(&SubmittedLink::deliberate(link.expose()), &purpose)
                 .await
                 .unwrap();
-            assert_eq!(verdict, Verdict::Accepted { email, purpose });
+            let Verdict::Accepted {
+                email: by_link,
+                purpose: for_purpose,
+            } = verdict
+            else {
+                panic!("the link for {email} was rejected: {verdict:?}")
+            };
+            assert_eq!(for_purpose, purpose);
+            verified_is(&by_link, &email);
+
+            // The code of a second challenge proves the same address.
+            let code = sent(&codes, &email, &purpose).await.code;
+            let verdict = codes.verify_code(&email, &purpose, code.expose()).await.unwrap();
+            let Verdict::Accepted { email: by_code, .. } = verdict else {
+                panic!("the code for {email} was rejected: {verdict:?}")
+            };
+            verified_is(&by_code, &email);
+            assert_eq!(by_code, by_link);
         }
 
         assert!(parsed > cases() / 2, "only {parsed} addresses parsed");

@@ -8,7 +8,7 @@ use laravel::rate_limit::{self, Limit, TooManyAttempts};
 use laravel::time::Timestamp;
 
 use crate::config::{EmailCodeConfig, InsecureConfig};
-use crate::identity::{Email, Purpose};
+use crate::identity::{Email, Purpose, VerifiedEmail};
 use crate::link::SubmittedLink;
 use crate::secret::{Code, Hasher, LinkToken};
 
@@ -102,8 +102,8 @@ impl Rejection {
 pub enum Verdict {
     /// It was, and can't be used again. The address and purpose are the ones it was issued for.
     Accepted {
-        /// The proven address.
-        email: Email,
+        /// The address the code or link was sent to.
+        email: VerifiedEmail,
         /// What the challenge allows.
         purpose: Purpose,
     },
@@ -342,7 +342,7 @@ impl EmailCodes {
         Ok(match rejection {
             Some(rejection) => Verdict::Rejected(rejection),
             None => Verdict::Accepted {
-                email: email.clone(),
+                email: VerifiedEmail::new(email.clone()),
                 purpose: purpose.clone(),
             },
         })
@@ -391,7 +391,7 @@ impl EmailCodes {
         };
 
         Ok(Verdict::Accepted {
-            email: stored_email(&email)?,
+            email: VerifiedEmail::new(stored_email(&email)?),
             purpose: purpose.clone(),
         })
     }

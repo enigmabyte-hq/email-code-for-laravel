@@ -470,6 +470,15 @@ fn answered(status: u16, body: &str) -> Result<Outcome, String> {
     }
 }
 
+/// The address and purpose a verdict accepted, or `None` for a rejection. A test can't build an
+/// accepted verdict to compare with, because only the crate makes a `VerifiedEmail`.
+pub fn accepted(verdict: Verdict) -> Option<(Email, Purpose)> {
+    match verdict {
+        Verdict::Accepted { email, purpose } => Some((email.into_email(), purpose)),
+        Verdict::Rejected(_) => None,
+    }
+}
+
 fn verdict(verdict: Verdict) -> Outcome {
     match verdict {
         Verdict::Accepted { email, purpose } => Outcome::Accepted((
