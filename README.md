@@ -16,11 +16,11 @@ let challenge = match codes.issue(&email, &Purpose::sign_in()).await? {
     Issue::Sent(challenge) => challenge,
     Issue::Throttled(throttled) => return wait(throttled.retry_after()),
 };
-mail::to(email.as_str()).send(SignInCode::new(&challenge)).await?;
+mail::to(email.as_str()).send(SignInCode { code: challenge.code }).await?;
 
 // Later, when the person types the code:
-if codes.verify_code(&email, &Purpose::sign_in(), &form.code).await?.is_accepted() {
-    // Find or create the account for `email` and start the session.
+if let Verdict::Accepted { email, .. } = codes.verify_code(&email, &Purpose::sign_in(), &form.code).await? {
+    // Find or create the account for the verified `email` and start the session.
 }
 ```
 
@@ -134,38 +134,37 @@ Set `EMAIL_CODE_LINKS=true` and each challenge also carries `challenge.link`, a 
 let url = format!("{}/login/link/{}", config.app.url, link.expose());
 ```
 
-1. **Redeem in a `POST`.** Mail scanners and browsers open links on their own, so the linked page shows a "Sign in" button that submits a form to the same address, and the link is redeemed in that `POST`:
+Mail scanners and browsers open links on their own, so the linked page shows a "Sign in" button that submits a form to the same address, and the link is redeemed in that `POST`:
 
-   ```rust
-   use email_code_for_laravel::{EmailCodes, LinkRoutes, Purpose, Rejection, SubmittedLink, Verdict};
+```rust
+use email_code_for_laravel::{EmailCodes, LinkRoutes, Purpose, Rejection, SubmittedLink, Verdict};
 
-   pub fn routes(route: &mut Router) {
-       route.get("/login/link/{token}", show);        // the page with the button
-       route.post_link("/login/link/{token}", store); // the only kind of route that redeems
-   }
+pub fn routes(route: &mut Router) {
+    route.get("/login/link/{token}", show);        // the page with the button
+    route.post_link("/login/link/{token}", store); // the only kind of route that redeems
+}
 
-   pub async fn store(link: SubmittedLink, codes: Inject<EmailCodes>) -> laravel::Result<Redirect> {
-       match codes.verify_link(&link, &Purpose::sign_in()).await? {
-           Verdict::Accepted { email, .. } => Ok(Redirect::to("/dashboard")),
-           Verdict::Rejected(_) => Err(laravel::abort_with(422, Rejection::MESSAGE)),
-       }
-   }
-   ```
+pub async fn store(link: SubmittedLink, codes: Inject<EmailCodes>) -> laravel::Result<Redirect> {
+    match codes.verify_link(&link, &Purpose::sign_in()).await? {
+        Verdict::Accepted { email, .. } => Ok(Redirect::to("/dashboard")),
+        Verdict::Rejected(_) => Err(laravel::abort_with(422, Rejection::MESSAGE)),
+    }
+}
+```
 
-   `verify_link` takes a `SubmittedLink`, and a handler is only given one as its first argument on a route registered with `post_link`, which registers a `POST` and nothing else. Passing the same handler to `route.get` is a compile error, because `SubmittedLink` can't be read from a request anywhere else. The handler's other arguments are the usual ones.
+`verify_link` takes a `SubmittedLink`, and a handler is only given one as its first argument on a route registered with `post_link`, which registers a `POST` and nothing else. Passing the same handler to `route.get` is a compile error, because `SubmittedLink` can't be read from a request anywhere else. The handler's other arguments are the usual ones.
 
-   Let the `GET` page name the address the link was sent to, with `codes.link_email(&token, &purpose)`, which looks the link up without using it:
+Let the `GET` page name the address the link was sent to, with `codes.link_email(&token, &purpose)`, which looks the link up without using it:
 
-   ```rust
-   pub async fn show(Params(mut parameters): Params<BTreeMap<String, String>>, codes: Inject<EmailCodes>) -> laravel::Result<Html> {
-       let token = parameters.remove("token").unwrap_or_default();
-       let email = codes.link_email(&token, &Purpose::sign_in()).await?; // None once it is used, replaced or expired
-       // Render "Sign in as {email}?" with the button, or "This link has expired" when it is None.
-   }
-   ```
+```rust
+pub async fn show(Params(mut parameters): Params<BTreeMap<String, String>>, codes: Inject<EmailCodes>) -> laravel::Result<Html> {
+    let token = parameters.remove("token").unwrap_or_default();
+    let email = codes.link_email(&token, &Purpose::sign_in()).await?; // None once it is used, replaced or expired
+    // Render "Sign in as {email}?" with the button, or "This link has expired" when it is None.
+}
+```
 
-   If the token reaches you another way, such as a JSON body, `SubmittedLink::deliberate(&token)` builds one by hand, without checking the request method.
-2. **What the first use closes.** By default, using the link closes the code and the other way round. Mail apps often open the link in a different browser than the one waiting for the code; set `EMAIL_CODE_EACH_SECRET_ONCE=true` to let the code and the link each work once, so the waiting browser can still sign in.
+By default, using the link closes the code and the other way round. Mail apps often open the link in a different browser than the one waiting for the code; `EMAIL_CODE_EACH_SECRET_ONCE=true` lets the code and the link each work once, so the waiting browser can still sign in.
 
 ## Other purposes
 
@@ -176,8 +175,6 @@ const DELETING: Purpose = Purpose::from_static("delete-account"); // a misnamed 
 
 codes.issue(&email, &DELETING).await?;
 ```
-
-`Purpose::new(..)` makes one from a name that is only known when the application runs.
 
 ## Configuration
 
