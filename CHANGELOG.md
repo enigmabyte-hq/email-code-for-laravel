@@ -11,6 +11,7 @@ What changed in each release, and what an application has to change to move to i
 - `Purpose` is a `Copy` type that holds a `&'static str`. `Purpose::new` and `InvalidPurpose` are removed.
 - `SubmittedLink::deliberate` is removed. A handler gets a `SubmittedLink` only on a route registered with `post_link`.
 - `Code::from_input` and `LinkToken::from_input` are private.
+- `EmailCodes::with_config` is removed. A purpose's own settings are set once, with `EmailCodeConfig::purpose`, and `issue`, `verify_code` and `verify_link` use them for that purpose.
 - `EmailCodeConfig`, `Challenge`, `Rejection` and `InsecureConfig` are `#[non_exhaustive]`.
 
 ### Added
@@ -19,6 +20,7 @@ What changed in each release, and what an application has to change to move to i
 - `Email::is_exactly` and `Email::matching`, also on `VerifiedEmail`, to compare the address stored on a row an account lookup returned.
 - `Verdict::accepted`, which returns the `VerifiedEmail` of an accepted verdict.
 - `FromStr`, `TryFrom<&str>`, `TryFrom<String>`, `AsRef<str>`, `Serialize` and `Deserialize` for `Email`. Each way in goes through `Email::parse`.
+- `EmailCodeConfig::purpose` and `PurposeSettings`, the rules, limits and link settings one purpose sets differently, and `EmailCodeConfig::for_purpose`, the settings in force for a purpose. The boot check covers every purpose.
 - `EmailCodes::forget`, which deletes the challenges of one address and purpose.
 - `EMAIL_CODE_CONNECTION`, the database connection that holds `email_code_challenges`.
 - `#[must_use]` on `Issue` and `Verdict`.
@@ -28,6 +30,7 @@ What changed in each release, and what an application has to change to move to i
 - Take the address from an accepted verdict as a `VerifiedEmail`: `email.as_str()` reads it and `email.into_email()` gives the `Email`.
 - Call `verify_code` outside your own `db::transaction` closures and outside middleware that wraps the request in a transaction, or set `EMAIL_CODE_JOIN_TRANSACTIONS=true`. The compiler does not report this one: the call returns an error when it runs.
 - Replace `Purpose::new("name")?` with `Purpose::from_static("name")`, usually in a `const`.
+- Replace `codes.with_config(settings)?` with `config.section_mut::<EmailCodeConfig>().purpose(PURPOSE)` in `with_config`, setting `rules`, `limits`, `links` or `each_secret_once` there, and call the injected `EmailCodes` for every purpose.
 - Replace `SubmittedLink::deliberate(..)` with a `POST` to a `post_link` route that has the token in its path.
 - Replace `EmailCodeConfig { field: value, ..other }` with assignments to the value from `config.section_mut::<EmailCodeConfig>()` or from `EmailCodeConfig::default()`. `with_rules` and `with_limits` work as before.
 - Add a wildcard arm to a `match` on `Rejection` or `InsecureConfig`.

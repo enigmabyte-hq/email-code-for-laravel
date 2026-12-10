@@ -17,6 +17,7 @@ mod secret;
 pub use codes::{Challenge, EmailCodes, Issue, Rejection, Verdict};
 pub use config::{
     CodeRules, DEFAULT_ALPHABET, EmailCodeConfig, InsecureConfig, Limits, MAXIMUM_TTL, MINIMUM_SAFETY_FACTOR,
+    PurposeSettings,
 };
 pub use identity::{Email, InvalidEmail, Purpose, VerifiedEmail};
 pub use link::{LinkHandler, LinkRoutes, SubmittedLink};
