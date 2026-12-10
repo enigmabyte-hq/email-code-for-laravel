@@ -582,6 +582,64 @@ async fn an_application_can_let_code_checks_join_its_transactions() -> laravel::
     .await
 }
 
+/// A link is redeemed in a transaction of the crate's own too, so that a link that was accepted
+/// stays used whatever the caller does next. Inside a transaction of the caller's it isn't looked
+/// at, whether it is the link that was sent, another one, or not shaped like one.
+#[laravel::test]
+async fn a_link_is_not_redeemed_inside_the_callers_transaction() {
+    let app = configure().with_env("EMAIL_CODE_LINKS", "true").create();
+
+    app.scope(async || {
+        let codes = app.resolve::<EmailCodes>().await;
+        let sign_in = Purpose::sign_in();
+        let challenge = send(&codes, &ada()).await;
+        let link = challenge.link.expect("links are on");
+
+        for token in [link.expose(), &"a".repeat(43), "short"] {
+            assert_eq!(
+                common::post_link_in_transaction(&app, &codes, &sign_in, token).await,
+                "not-checked",
+                "{}",
+                token.len()
+            );
+        }
+
+        assert_eq!(
+            common::post_link(&app, &codes, &sign_in, link.expose()).await,
+            Some((ada(), sign_in))
+        );
+    })
+    .await;
+}
+
+#[laravel::test]
+async fn an_application_can_let_links_join_its_transactions() {
+    let app = configure()
+        .with_envs([("EMAIL_CODE_LINKS", "true"), ("EMAIL_CODE_JOIN_TRANSACTIONS", "true")])
+        .create();
+
+    app.scope(async || {
+        let codes = app.resolve::<EmailCodes>().await;
+        let sign_in = Purpose::sign_in();
+        let challenge = send(&codes, &ada()).await;
+        let link = challenge.link.expect("links are on");
+
+        assert_eq!(
+            common::post_link_in_transaction(&app, &codes, &sign_in, &"a".repeat(43)).await,
+            "rejected Wrong"
+        );
+        assert_eq!(
+            common::post_link_in_transaction(&app, &codes, &sign_in, link.expose()).await,
+            "accepted ada@example.test sign-in"
+        );
+        assert_eq!(
+            common::post_link_in_transaction(&app, &codes, &sign_in, link.expose()).await,
+            "rejected Wrong"
+        );
+    })
+    .await;
+}
+
 /// The refusal comes before anything else, so it is the same for an address that is out of
 /// wrong codes for the day.
 #[laravel::test]

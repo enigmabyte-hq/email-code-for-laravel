@@ -60,9 +60,10 @@ pub struct EmailCodeConfig {
     /// a deadlock between racing requests. Each run starts over, so nothing is counted twice.
     #[env("EMAIL_CODE_TRANSACTION_ATTEMPTS", default = 5)]
     pub transaction_attempts: u32,
-    /// Whether a code may be checked inside a database transaction the caller opened. Off, such a
-    /// check is refused with an error. On, the check joins the caller's transaction, and a wrong
-    /// code is counted only if that transaction commits.
+    /// Whether a code or link may be checked inside a database transaction the caller opened. Off,
+    /// such a check is refused with an error. On, the check joins the caller's transaction: a
+    /// wrong code is counted, and an accepted code or link used up, only if that transaction
+    /// commits.
     #[env("EMAIL_CODE_JOIN_TRANSACTIONS", default = false)]
     pub join_transactions: bool,
     /// Whether the scheduler deletes expired challenges every hour.

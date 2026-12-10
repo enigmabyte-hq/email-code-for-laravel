@@ -122,7 +122,7 @@ pub async fn verify(codes: Inject<EmailCodes>, form: Valid<EnterCode>) -> larave
 }
 ```
 
-Call `verify_code` outside any database transaction of your own. Inside one, such as a `db::transaction` closure or a middleware that wraps the request in a transaction, it returns an error and checks nothing. [Configuration](#configuration) says how to change that.
+Call `verify_code` and `verify_link` outside any database transaction of your own. Inside one, such as a `db::transaction` closure or a middleware that wraps the request in a transaction, they return an error and check nothing. [Configuration](#configuration) says how to change that.
 
 `email` in an accepted verdict is a `VerifiedEmail`, a type only `verify_code` and `verify_link` make. If the function that signs a person in takes a `&VerifiedEmail`, it can't be called with an address that was only typed into a form.
 
@@ -190,7 +190,7 @@ codes.issue(&email, &DELETING).await?;
 | `EMAIL_CODE_SENDS_PER_HOUR` | `5` | Sends to one address per hour (`0` turns it off) |
 | `EMAIL_CODE_WRONG_CODES_PER_DAY` | `25` | Wrong codes one address may get per day across all its challenges (`0` turns it off; it and `EMAIL_CODE_SENDS_PER_HOUR` can't both be `0`) |
 | `EMAIL_CODE_TRANSACTION_ATTEMPTS` | `5` | Times a redeem or send transaction is run if the database aborts it for a deadlock |
-| `EMAIL_CODE_JOIN_TRANSACTIONS` | `false` | Let `verify_code` run inside a transaction you opened, instead of returning an error |
+| `EMAIL_CODE_JOIN_TRANSACTIONS` | `false` | Let `verify_code` and `verify_link` run inside a transaction you opened, instead of returning an error |
 | `EMAIL_CODE_PRUNE` | `true` | Schedule `email-code:purge` hourly |
 
 Or set them in code with `config.section_mut::<EmailCodeConfig>()` in `with_config`. Whichever way, the application refuses to start unless the number of possible codes is at least 1,000,000 times `EMAIL_CODE_MAX_ATTEMPTS`, and at least 1,000,000 times the wrong codes the limits allow one address in a day. That is `EMAIL_CODE_WRONG_CODES_PER_DAY`, or 24 times `EMAIL_CODE_SENDS_PER_HOUR` times `EMAIL_CODE_MAX_ATTEMPTS` when that is lower or the daily limit is off.
@@ -244,7 +244,7 @@ Application::configure()
 
 `rules`, `limits`, `links` and `each_secret_once` can be set this way, and whatever is left unset is the application's. The check at startup covers every purpose. `EmailCodes::config()` returns the application's settings, and `.for_purpose(&DELETING)` on them gives the ones in force for a purpose.
 
-`EmailCodes` runs its queries on whichever connection is the default where you call it, so it follows `db::using_connection(..)`. With `EMAIL_CODE_JOIN_TRANSACTIONS=true`, `verify_code` joins a transaction you opened, and a wrong code is counted only when that transaction commits.
+`EmailCodes` runs its queries on whichever connection is the default where you call it, so it follows `db::using_connection(..)`. With `EMAIL_CODE_JOIN_TRANSACTIONS=true`, `verify_code` and `verify_link` join a transaction you opened: a wrong code is counted, and an accepted code or link used up, only when that transaction commits. `issue` always joins one.
 
 ## Security
 

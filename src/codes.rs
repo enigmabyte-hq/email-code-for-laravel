@@ -155,22 +155,25 @@ fn stored_email(email: &str) -> laravel::Result<Email> {
     Email::parse(email).map_err(|_| laravel::abort_with(500, format!("{TABLE} holds an unusable email")))
 }
 
-/// The error for a code checked inside a transaction the caller opened, when the settings don't
-/// allow it.
-fn inside_a_transaction() -> laravel::Error {
+/// The error for a code or link checked inside a transaction the caller opened, when the settings
+/// don't allow it.
+fn inside_a_transaction(method: &str) -> laravel::Error {
     laravel::abort_with(
         500,
-        "email-code-for-laravel: verify_code was called inside a database transaction. Call it outside the \
-         transaction, or set EMAIL_CODE_JOIN_TRANSACTIONS=true if the transaction always commits after a \
-         rejected code.",
+        format!(
+            "email-code-for-laravel: {method} was called inside a database transaction. Call it outside the \
+             transaction, or set EMAIL_CODE_JOIN_TRANSACTIONS=true to let it join one. What it writes is then \
+             kept only if that transaction commits."
+        ),
     )
 }
 
 /// Issues and redeems challenges in the application's database, on the application's clock.
 ///
-/// Queries run on whichever connection is the default where you call a method. Sending and links
-/// join a transaction that is open there. [`verify_code`](Self::verify_code) returns an error
-/// inside one, unless [`join_transactions`](EmailCodeConfig::join_transactions) is on.
+/// Queries run on whichever connection is the default where you call a method. Sending joins a
+/// transaction that is open there. [`verify_code`](Self::verify_code) and
+/// [`verify_link`](Self::verify_link) return an error inside one, unless
+/// [`join_transactions`](EmailCodeConfig::join_transactions) is on.
 #[derive(Clone, Debug)]
 pub struct EmailCodes {
     config: EmailCodeConfig,
@@ -254,7 +257,8 @@ impl EmailCodes {
     /// caller opened, such as in a `db::transaction` closure. Call it outside the transaction, or
     /// turn on [`join_transactions`](EmailCodeConfig::join_transactions)
     /// (`EMAIL_CODE_JOIN_TRANSACTIONS=true`) if that transaction always commits after a rejected
-    /// code. Also fails when the database or the cache store does.
+    /// code: a wrong code is counted only if it does. Also fails when the database or the cache
+    /// store does.
     pub async fn verify_code(&self, email: &Email, purpose: &Purpose, input: &str) -> laravel::Result<Verdict> {
         let config = &self.config.for_purpose(purpose);
         let now = laravel::now().timestamp().as_second();
@@ -267,7 +271,7 @@ impl EmailCodes {
 
         let rejection = db::transaction_with_attempts(config.transaction_attempts, async |tx| {
             if tx.level() > 1 && !config.join_transactions {
-                return Err(inside_a_transaction());
+                return Err(inside_a_transaction("verify_code"));
             }
             if let Some((key, limit)) = &wrong_codes
                 && rate_limit::check(key, *limit).await?.is_err()
@@ -357,18 +361,27 @@ impl EmailCodes {
     /// [`LinkRoutes::post_link`](crate::LinkRoutes::post_link). The `GET` the email links to must
     /// not redeem anything: mail scanners and browsers follow links on their own and would spend
     /// it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error, and looks at nothing, when it is called inside a database transaction the
+    /// caller opened, as [`verify_code`](Self::verify_code) does. With
+    /// [`join_transactions`](EmailCodeConfig::join_transactions) on it joins that transaction, and
+    /// the link is used up only if the transaction commits. Also fails when the database does.
     pub async fn verify_link(&self, link: &SubmittedLink, purpose: &Purpose) -> laravel::Result<Verdict> {
-        let Some(token) = LinkToken::from_input(link.token()) else {
-            return Ok(Verdict::Rejected(Rejection::Wrong));
-        };
-        let link_hash = self.hasher.link(&token);
+        let link_hash = LinkToken::from_input(link.token()).map(|token| self.hasher.link(&token));
         let now = laravel::now().timestamp().as_second();
         let config = &self.config.for_purpose(purpose);
 
-        let redeemed = db::transaction_with_attempts(config.transaction_attempts, async |_| {
+        let redeemed = db::transaction_with_attempts(config.transaction_attempts, async |tx| {
+            if tx.level() > 1 && !config.join_transactions {
+                return Err(inside_a_transaction("verify_link"));
+            }
+            let Some(link_hash) = &link_hash else { return Ok(None) };
+
             claim(col("link_hash").eq(link_hash.as_str())).await?;
             let open: Option<Row> = db::table(TABLE)
-                .filter(open_link(&link_hash, purpose, now))
+                .filter(open_link(link_hash, purpose, now))
                 .lock_for_update()
                 .first()
                 .await?;

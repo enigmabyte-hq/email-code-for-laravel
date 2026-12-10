@@ -65,13 +65,16 @@ pub fn configure() -> ApplicationBuilder {
                 // names the address, and the page's button posts to the same address.
                 route.get(LINK_ROUTE, show_link);
                 route.post_link(LINK_ROUTE, redeem_link);
+                route.post_link(LINK_IN_TRANSACTION_ROUTE, redeem_link_in_transaction);
             });
         })
         .refresh_database()
 }
 
 const LINK_ROUTE: &str = "/model/link/{purpose}/{token}";
+const LINK_IN_TRANSACTION_ROUTE: &str = "/model/link-in-transaction/{purpose}/{token}";
 const CONFIRM_PAGE: &str = "confirm";
+const NOT_CHECKED: &str = "not-checked";
 
 /// The service under the settings the model is playing, for the link route to redeem with.
 #[derive(Default)]
@@ -106,6 +109,36 @@ async fn redeem_link(
         Verdict::Accepted { email, purpose } => format!("accepted {} {}", email.as_str(), purpose.as_str()),
         Verdict::Rejected(reason) => format!("rejected {reason:?}"),
     })
+}
+
+/// Redeems a link inside a database transaction the handler opened and then commits. Answers
+/// `not-checked` when the service refuses to look at the link there.
+async fn redeem_link_in_transaction(
+    link: SubmittedLink,
+    Params(mut parameters): Params<BTreeMap<String, String>>,
+    playing: Inject<Playing>,
+) -> laravel::Result<String> {
+    let codes = playing.0.lock().unwrap().clone().expect("a model is playing");
+    let purpose = purpose_named(&parameters.remove("purpose").unwrap_or_default());
+
+    match db::transaction(async |_| codes.verify_link(&link, &purpose).await).await {
+        Ok(Verdict::Accepted { email, purpose }) => Ok(format!("accepted {} {}", email.as_str(), purpose.as_str())),
+        Ok(Verdict::Rejected(reason)) => Ok(format!("rejected {reason:?}")),
+        Err(error) if error.to_string().contains("EMAIL_CODE_JOIN_TRANSACTIONS") => Ok(NOT_CHECKED.to_owned()),
+        Err(error) => Err(error),
+    }
+}
+
+/// Posts a link to the route that redeems it inside a transaction of the handler's own, under
+/// `codes`' settings, and returns what the route answered: `accepted` with the address and
+/// purpose, `rejected Wrong`, or `not-checked`.
+pub async fn post_link_in_transaction(app: &Application, codes: &EmailCodes, purpose: &Purpose, token: &str) -> String {
+    *app.resolve::<Playing>().await.0.lock().unwrap() = Some(codes.clone());
+    let uri = LINK_IN_TRANSACTION_ROUTE
+        .replace("{purpose}", purpose.as_str())
+        .replace("{token}", token);
+
+    app.post(uri).await.text()
 }
 
 /// The purpose a test's URL or generated case names. An application's purposes are fixed in its
@@ -188,6 +221,12 @@ pub enum Step {
     },
     /// Open the newest email's link.
     RightLink(Slot),
+    /// Open the newest email's link, or one that was never issued, on a route whose handler
+    /// redeems it inside a database transaction that it opened and then commits.
+    LinkInTransaction {
+        slot: Slot,
+        right: bool,
+    },
     /// Open the link from an earlier email.
     OlderLink(Slot),
     /// Open a link that was never issued.
@@ -223,6 +262,7 @@ pub fn steps() -> impl Strategy<Value = Vec<Step>> {
         1 => slot().prop_map(Step::OlderCode),
         1 => (slot(), slot()).prop_map(|(at, from)| Step::SomeoneElsesCode { at, from }),
         2 => slot().prop_map(Step::RightLink),
+        2 => (slot(), any::<bool>()).prop_map(|(slot, right)| Step::LinkInTransaction { slot, right }),
         1 => slot().prop_map(Step::OlderLink),
         1 => Just(Step::UnknownLink),
         2 => (slot(), any::<bool>(), any::<bool>()).prop_map(|(slot, older, elsewhere)| Step::ShowLink { slot, older, elsewhere }),
@@ -280,7 +320,8 @@ fn code_length((.., wrong_codes_per_day): Dials) -> usize {
 /// limiter, and `tests/package.rs` checks that they are applied. The daily wrong-code cap is
 /// usually on and low, so the steps run into it, and the model restates how the rate limiter
 /// spends and returns it. Sometimes it is off, with an hourly send limit no case reaches, since
-/// one of the two must be on. Code checks may or may not join a transaction the caller opened.
+/// one of the two must be on. Code and link checks may or may not join a transaction the caller
+/// opened.
 /// Half the time the second purpose has settings of its own.
 pub fn settings() -> impl Strategy<Value = Settings> {
     (dials(), prop::option::of(dials()), any::<bool>()).prop_map(|(application, second_purpose, join_transactions)| {
@@ -334,7 +375,7 @@ enum Outcome {
     Refused,
     /// The page with the button, naming the address of this slot when the link was open.
     Showed(Option<usize>),
-    /// The code was not looked at, and the caller got an error.
+    /// The code or link was not looked at, and the caller got an error.
     NotChecked,
 }
 
@@ -549,6 +590,7 @@ fn answered(status: u16, body: &str) -> Result<Outcome, String> {
             PURPOSES.iter().position(|known| known == purpose).unwrap(),
         ))),
         (200, ["rejected", "Wrong"]) => Ok(Outcome::Rejected(Rejection::Wrong)),
+        (200, [NOT_CHECKED]) => Ok(Outcome::NotChecked),
         _ => Err(format!("the link route answered {status}: {body}")),
     }
 }
@@ -691,6 +733,25 @@ pub async fn play(
                     .get(slot)
                     .and_then(|inbox| inbox.newest.as_ref()?.link.clone());
                 opened_link(&mut model, slot.1, link.unwrap_or("f".repeat(43))).await?
+            }
+            Step::LinkInTransaction { slot, right } => {
+                let newest = model
+                    .inboxes
+                    .get(slot)
+                    .and_then(|inbox| inbox.newest.as_ref()?.link.clone());
+                let token = newest.filter(|_| *right).unwrap_or("9".repeat(43));
+                let uri = LINK_IN_TRANSACTION_ROUTE
+                    .replace("{purpose}", PURPOSES[slot.1])
+                    .replace("{token}", &token);
+                let response = app.post(uri).await;
+                let actual = answered(response.status().as_u16(), &response.text())?;
+
+                if in_force[0].join_transactions {
+                    (model.open_link(now, &token, slot.1), actual)
+                } else {
+                    // The model is left alone: a link that was refused must stay open.
+                    (Outcome::NotChecked, actual)
+                }
             }
             Step::OlderLink(slot) => {
                 let link = model

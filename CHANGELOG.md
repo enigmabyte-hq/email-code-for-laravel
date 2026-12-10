@@ -7,7 +7,7 @@ What changed in each release, and what an application has to change to move to i
 ### Changed
 
 - `Verdict::Accepted` carries a `VerifiedEmail` instead of an `Email`. Only `verify_code` and `verify_link` make one.
-- `verify_code` returns an error when it is called inside a database transaction the caller opened. `EMAIL_CODE_JOIN_TRANSACTIONS=true` makes it join that transaction instead.
+- `verify_code` and `verify_link` return an error when they are called inside a database transaction the caller opened. `EMAIL_CODE_JOIN_TRANSACTIONS=true` makes them join that transaction instead.
 - `Purpose` is a `Copy` type that holds a `&'static str`. `Purpose::new` and `InvalidPurpose` are removed.
 - `SubmittedLink::deliberate` is removed. A handler gets a `SubmittedLink` only on a route registered with `post_link`.
 - `Code::from_input` and `LinkToken::from_input` are private.
@@ -25,7 +25,7 @@ What changed in each release, and what an application has to change to move to i
 ### Upgrading from 0.2
 
 - Take the address from an accepted verdict as a `VerifiedEmail`: `email.as_str()` reads it and `email.into_email()` gives the `Email`.
-- Call `verify_code` outside your own `db::transaction` closures and outside middleware that wraps the request in a transaction, or set `EMAIL_CODE_JOIN_TRANSACTIONS=true`. The compiler does not report this one: the call returns an error when it runs.
+- Call `verify_code` and `verify_link` outside your own `db::transaction` closures and outside middleware that wraps the request in a transaction, or set `EMAIL_CODE_JOIN_TRANSACTIONS=true`. The compiler does not report this one: the call returns an error when it runs.
 - Replace `Purpose::new("name")?` with `Purpose::from_static("name")`, usually in a `const`.
 - Replace `codes.with_config(settings)?` with `config.section_mut::<EmailCodeConfig>().purpose(PURPOSE)` in `with_config`, setting `rules`, `limits`, `links` or `each_secret_once` there, and call the injected `EmailCodes` for every purpose.
 - Replace `SubmittedLink::deliberate(..)` with a `POST` to a `post_link` route that has the token in its path.
