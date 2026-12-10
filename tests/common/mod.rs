@@ -77,7 +77,7 @@ async fn show_link(
 ) -> laravel::Result<String> {
     let codes = playing.0.lock().unwrap().clone().expect("a model is playing");
     let token = parameters.remove("token").unwrap_or_default();
-    let purpose = Purpose::new(&parameters.remove("purpose").unwrap_or_default()).unwrap();
+    let purpose = purpose_named(&parameters.remove("purpose").unwrap_or_default());
 
     Ok(match codes.link_email(&token, &purpose).await? {
         Some(email) => format!("{CONFIRM_PAGE} {}", email.as_str()),
@@ -92,12 +92,41 @@ async fn redeem_link(
     playing: Inject<Playing>,
 ) -> laravel::Result<String> {
     let codes = playing.0.lock().unwrap().clone().expect("a model is playing");
-    let purpose = Purpose::new(&parameters.remove("purpose").unwrap_or_default()).unwrap();
+    let purpose = purpose_named(&parameters.remove("purpose").unwrap_or_default());
 
     Ok(match codes.verify_link(&link, &purpose).await? {
         Verdict::Accepted { email, purpose } => format!("accepted {} {}", email.as_str(), purpose.as_str()),
         Verdict::Rejected(reason) => format!("rejected {reason:?}"),
     })
+}
+
+/// The purpose a test's URL or generated case names. An application's purposes are fixed in its
+/// source; a test that draws names at random keeps each one for the rest of the run.
+pub fn purpose_named(name: &str) -> Purpose {
+    Purpose::from_static(Box::leak(name.to_owned().into_boxed_str()))
+}
+
+/// Redeems a link the only way an application can: a `POST` to a route registered with
+/// `post_link`, here the model's, under `codes`' settings. Returns the address and purpose the
+/// route accepted, or `None` when it rejected the link.
+pub async fn post_link(
+    app: &Application,
+    codes: &EmailCodes,
+    purpose: &Purpose,
+    token: &str,
+) -> Option<(Email, Purpose)> {
+    *app.resolve::<Playing>().await.0.lock().unwrap() = Some(codes.clone());
+    let uri = LINK_ROUTE
+        .replace("{purpose}", purpose.as_str())
+        .replace("{token}", token);
+    let response = app.post(uri).await;
+    let (status, body) = (response.status().as_u16(), response.text());
+
+    match body.split(' ').collect::<Vec<_>>().as_slice() {
+        ["accepted", email, purpose] if status == 200 => Some((Email::parse(email).unwrap(), purpose_named(purpose))),
+        ["rejected", "Wrong"] if status == 200 => None,
+        _ => panic!("the link route answered {status}: {body}"),
+    }
 }
 
 /// The methods a link's URL might be asked for with, other than the one that may redeem it.
@@ -121,7 +150,7 @@ pub fn seconds_now() -> i64 {
 const EMAILS: [&str; 2] = ["ada@example.test", "grace@example.test"];
 const PURPOSES: [&str; 2] = ["sign-in", "delete-account"];
 /// The same purposes as constants. The model's steps use these, and the link route reads its
-/// purpose from the URL when the request comes in, so both ways of naming one are played.
+/// purpose's name from the URL when the request comes in.
 const FIXED_PURPOSES: [Purpose; 2] = [Purpose::sign_in(), Purpose::from_static(PURPOSES[1])];
 
 /// An address and purpose, as indexes into the lists above.
@@ -223,18 +252,17 @@ pub fn settings() -> impl Strategy<Value = EmailCodeConfig> {
     )
         .prop_map(
             |(max_attempts, ttl, links, each_secret_once, wrong_codes_per_day, join_transactions)| {
-                EmailCodeConfig {
-                    code_length: 6,
-                    alphabet: email_code_for_laravel::DEFAULT_ALPHABET.to_owned(),
-                    max_attempts,
-                    links,
-                    each_secret_once,
-                    transaction_attempts: 5,
-                    join_transactions,
-                    prune: true,
-                    ..EmailCodeConfig::default()
-                }
-                .with_limits(
+                let mut config = EmailCodeConfig::default();
+                config.code_length = 6;
+                email_code_for_laravel::DEFAULT_ALPHABET.clone_into(&mut config.alphabet);
+                config.max_attempts = max_attempts;
+                config.links = links;
+                config.each_secret_once = each_secret_once;
+                config.transaction_attempts = 5;
+                config.join_transactions = join_transactions;
+                config.prune = true;
+
+                config.with_limits(
                     Limits {
                         ttl,
                         send_cooldown: 0,
@@ -449,7 +477,7 @@ impl Model {
 }
 
 fn address(slot: Slot) -> (Email, Purpose) {
-    (Email::parse(EMAILS[slot.0]).unwrap(), FIXED_PURPOSES[slot.1].clone())
+    (Email::parse(EMAILS[slot.0]).unwrap(), FIXED_PURPOSES[slot.1])
 }
 
 /// A code one character away from `code`, or a fixed code when there is none to be near.
@@ -511,9 +539,11 @@ pub async fn play(app: &Application, codes: &EmailCodes, steps: &[Step]) -> Resu
     let start = seconds_now();
     *app.resolve::<Playing>().await.0.lock().unwrap() = Some(codes.clone());
     let elsewhere = codes
-        .with_config(EmailCodeConfig {
-            max_attempts: settings.max_attempts + 2,
-            ..settings.clone()
+        .with_config({
+            let mut more_attempts = settings.clone();
+            more_attempts.max_attempts += 2;
+
+            more_attempts
         })
         .map_err(|error| format!("the second service's settings were refused: {error}"))?;
 

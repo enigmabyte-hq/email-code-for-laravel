@@ -17,6 +17,7 @@ pub const MAXIMUM_TTL: u32 = 86_400;
 // Each switch is its own environment variable.
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Clone, Debug, PartialEq, Eq, Section)]
+#[non_exhaustive]
 pub struct EmailCodeConfig {
     /// Characters in a code.
     #[env("EMAIL_CODE_LENGTH", default = 6)]
@@ -65,6 +66,7 @@ pub struct EmailCodeConfig {
 
 /// Why the settings were refused.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
 pub enum InsecureConfig {
     /// The alphabet has a character codes can't use.
     #[error("EMAIL_CODE_ALPHABET may hold only ASCII capitals and digits")]
