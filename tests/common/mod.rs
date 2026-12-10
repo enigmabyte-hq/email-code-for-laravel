@@ -121,7 +121,7 @@ async fn redeem_link_in_transaction(
     let codes = playing.0.lock().unwrap().clone().expect("a model is playing");
     let purpose = purpose_named(&parameters.remove("purpose").unwrap_or_default());
 
-    match db::transaction(async |_| codes.verify_link(&link, &purpose).await).await {
+    match Box::pin(db::transaction(async |_| codes.verify_link(&link, &purpose).await)).await {
         Ok(Verdict::Accepted { email, purpose }) => Ok(format!("accepted {} {}", email.as_str(), purpose.as_str())),
         Ok(Verdict::Rejected(reason)) => Ok(format!("rejected {reason:?}")),
         Err(error) if error.to_string().contains("EMAIL_CODE_JOIN_TRANSACTIONS") => Ok(NOT_CHECKED.to_owned()),
@@ -200,6 +200,9 @@ type Slot = (usize, usize);
 #[derive(Clone, Debug)]
 pub enum Step {
     Issue(Slot),
+    /// Ask for an email at the same moment as the one before it: the new challenge is saved
+    /// without closing the earlier one's link.
+    RacingIssue(Slot),
     /// Type the code from the newest email.
     RightCode(Slot),
     /// Type a code that differs from the newest email's in one character.
@@ -255,6 +258,7 @@ fn slot() -> impl Strategy<Value = Slot> {
 pub fn steps() -> impl Strategy<Value = Vec<Step>> {
     let step = prop_oneof![
         4 => slot().prop_map(Step::Issue),
+        2 => slot().prop_map(Step::RacingIssue),
         3 => slot().prop_map(Step::RightCode),
         4 => slot().prop_map(Step::WrongCode),
         1 => slot().prop_map(Step::Gibberish),
@@ -568,6 +572,18 @@ fn address(slot: Slot) -> (Email, Purpose) {
     (Email::parse(EMAILS[slot.0]).unwrap(), FIXED_PURPOSES[slot.1])
 }
 
+/// The newest challenge for an address and purpose that still has an open link: its id and the
+/// link's stored hash.
+async fn newest_link_hash(email: &Email, purpose: &Purpose) -> laravel::Result<Option<(i64, String)>> {
+    let newest = db::table("email_code_challenges")
+        .filter(db::col("email").eq(email.as_str()) & db::col("purpose").eq(purpose.as_str()))
+        .order_by(db::col("id").desc());
+    let id: Option<i64> = newest.clone().value("id").await?;
+    let link_hash: Option<String> = newest.value("link_hash").await?.flatten();
+
+    Ok(id.zip(link_hash))
+}
+
 /// A code one character away from `code`, or a fixed code when there is none to be near.
 fn near_miss(code: Option<&str>, settings: &EmailCodeConfig) -> String {
     let Some(code) = code else { return "AAAAAA".to_owned() };
@@ -657,10 +673,22 @@ pub async fn play(
         };
 
         let (expected, actual) = match step {
-            Step::Issue(slot) => {
+            Step::Issue(slot) | Step::RacingIssue(slot) => {
                 let settings = &in_force[slot.1];
                 let (email, purpose) = address(*slot);
+                let earlier = match step {
+                    Step::RacingIssue(_) => newest_link_hash(&email, &purpose).await.map_err(failed)?,
+                    _ => None,
+                };
                 let issued = codes.issue(&email, &purpose).await.map_err(failed)?;
+                // The model is told nothing of this: an earlier link stays closed all the same.
+                if let (Issue::Sent(_), Some((id, link_hash))) = (&issued, earlier) {
+                    db::table("email_code_challenges")
+                        .filter(db::col("id").eq(id))
+                        .update(db::values! { link_hash: link_hash })
+                        .await
+                        .map_err(failed)?;
+                }
                 // With the send limits out of reach, only an address out of wrong codes is sent nothing.
                 let expected = if model.may_guess(*slot, now_exactly) {
                     Outcome::Sent

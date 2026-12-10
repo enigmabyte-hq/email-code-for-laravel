@@ -26,16 +26,16 @@ if let Verdict::Accepted { email, .. } = codes.verify_code(&email, &Purpose::sig
 
 ## What it does
 
-The crate generates codes and links, stores an HMAC-SHA-256 of each one under a key derived from `APP_KEY`, and checks what a visitor submits against it. It ships a service provider, its configuration, one migration, and a command that prunes old rows.
+The crate generates codes and links, stores an HMAC-SHA-256 of each one under a key derived from `APP_KEY`, and checks what a visitor submits against it. It ships a service provider, its configuration, the migrations for one table, and a command that prunes old rows.
 
 - A code is 6 characters from 31 by default, valid for 15 minutes, and closed after 5 wrong tries. Each address and purpose has one open challenge; sending a new code closes the previous one.
-- Checking and redeeming lock the challenge row (SQLite takes its write lock), and a challenge is redeemed once.
+- Checking and redeeming lock the challenge row (SQLite takes its write lock), and a challenge is redeemed once. A code or link is taken only from the newest challenge sent to its address for the purpose.
 - Per address, a new code can be sent after 30 seconds and about 5 times an hour, and after 25 wrong codes in a day across all its challenges, codes are refused until the allowance refills. These counts use Laravel's rate limiter.
 - `Email::parse` lowercases the address, writes an international domain in its ASCII `xn--` form, and accepts local parts of ASCII letters, digits and ``!#$%&'*+/=?^_`{|}~-``. `email.is_exactly(&user.email)` compares two addresses byte for byte; on MySQL and MariaDB, a `utf8mb4_bin` email column makes lookups compare the same way.
 - `Verdict::Rejected` carries the reason, and `Rejection::MESSAGE` is one message for every reason.
 - Changing `APP_KEY` invalidates the codes in flight. `email-code:purge` deletes expired challenges, with their addresses, every hour.
 
-Your application keeps the parts that are specific to it: the pages, the email, finding or creating the account, and starting the session.
+Your application keeps the parts that are specific to it: the pages, the email, finding or creating the account, and starting the session. [What your application does](#what-your-application-does) lists them.
 
 ## Installation
 
@@ -245,6 +245,17 @@ Application::configure()
 `rules`, `limits`, `links` and `each_secret_once` can be set this way, and whatever is left unset is the application's. The check at startup covers every purpose. `EmailCodes::config()` returns the application's settings, and `.for_purpose(&DELETING)` on them gives the ones in force for a purpose.
 
 `EmailCodes` runs its queries on whichever connection is the default where you call it, so it follows `db::using_connection(..)`. With `EMAIL_CODE_JOIN_TRANSACTIONS=true`, `verify_code` and `verify_link` join a transaction you opened: a wrong code is counted, and an accepted code or link used up, only when that transaction commits. `issue` always joins one.
+
+## What your application does
+
+The crate counts sends and wrong codes for each address. The rest is the application's:
+
+- **Limit requests per client.** Put the framework's `Throttle` middleware on the routes that send a code and that check one. The crate's limits are per address, so without it one client can ask for codes for any number of addresses and try codes against each of them.
+- **Expect the limits to be used on someone else's address.** They count requests for an address, whoever makes them. Someone who knows a person's address can use up its sends for the hour or its wrong codes for the day, and the person's own requests are then refused until the allowance comes back. Limiting per client slows this down. `Issue::Throttled` and `Rejection::LockedOut` for one address are what to watch for, and support needs another way to let the person in.
+- **Register link routes in the `web` group**, where the framework checks that a `POST` comes from your own pages, and put `csrf_field()` in the form with the button.
+- **Regenerate the session ID when you sign the person in.** The framework's `auth.login` does; a sign-in of your own calls `session.regenerate()`.
+- **Keep the scheduler running.** `email_code_challenges` holds each address that asked for a code until the challenge expires and the next hourly `email-code:purge` deletes it.
+- **Write the email.** Say what the code is for and when it expires.
 
 ## Security
 
