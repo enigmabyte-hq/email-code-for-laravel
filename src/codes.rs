@@ -17,6 +17,7 @@ const TABLE: &str = "email_code_challenges";
 /// The secrets of a challenge that was just issued. This is the only time they exist in the clear:
 /// put them in the email and drop them.
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct Challenge {
     /// The code to show.
     pub code: Code,
@@ -54,6 +55,7 @@ pub enum Issue {
 /// This is for logs and metrics. Show the person [`Rejection::MESSAGE`] whatever the reason, so the
 /// reply doesn't tell a guesser which part was wrong.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Rejection {
     /// The code or link doesn't match.
     Wrong,
@@ -351,7 +353,7 @@ impl EmailCodes {
             Some(rejection) => Verdict::Rejected(rejection),
             None => Verdict::Accepted {
                 email: VerifiedEmail::new(email.clone()),
-                purpose: purpose.clone(),
+                purpose: *purpose,
             },
         })
     }
@@ -400,7 +402,7 @@ impl EmailCodes {
 
         Ok(Verdict::Accepted {
             email: VerifiedEmail::new(stored_email(&email)?),
-            purpose: purpose.clone(),
+            purpose: *purpose,
         })
     }
 

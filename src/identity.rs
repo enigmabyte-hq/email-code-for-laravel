@@ -1,6 +1,5 @@
 //! Who a challenge is for and what it lets them do.
 
-use std::borrow::Cow;
 use std::fmt;
 
 /// An email address in the one form the crate compares and stores: ASCII, lowercase, with an
@@ -179,13 +178,20 @@ impl PartialEq<VerifiedEmail> for Email {
 
 /// What redeeming a challenge allows, such as signing in or confirming an account deletion. A code
 /// sent for one purpose is never accepted for another.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct Purpose(Cow<'static, str>);
-
-/// The input wasn't usable as a purpose.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("a purpose is 1 to 64 lowercase ASCII letters, digits, hyphens or underscores")]
-pub struct InvalidPurpose;
+///
+/// A purpose is a name fixed in the source. The send and wrong-code limits are counted for each
+/// address and purpose, so an application has as many of those counts per address as it has
+/// purposes. A name put together while the application runs is not accepted:
+///
+/// ```compile_fail
+/// use email_code_for_laravel::Purpose;
+///
+/// fn confirming(order: u64) -> Purpose {
+///     Purpose::from_static(&format!("confirm-order-{order}"))
+/// }
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Purpose(&'static str);
 
 impl Purpose {
     /// Signing in.
@@ -194,8 +200,8 @@ impl Purpose {
         Self::from_static("sign-in")
     }
 
-    /// A purpose of your own that is fixed in the source, such as `delete-account`. In a `const`
-    /// a misnamed one is a compile error:
+    /// A purpose of your own, such as `delete-account`. In a `const` a misnamed one is a compile
+    /// error:
     ///
     /// ```
     /// use email_code_for_laravel::Purpose;
@@ -219,20 +225,13 @@ impl Purpose {
             "a purpose is 1 to 64 lowercase ASCII letters, digits, hyphens or underscores"
         );
 
-        Self(Cow::Borrowed(name))
-    }
-
-    /// A purpose whose name is only known when the application runs.
-    pub fn new(name: &str) -> Result<Self, InvalidPurpose> {
-        Self::shaped(name)
-            .then(|| Self(Cow::Owned(name.to_owned())))
-            .ok_or(InvalidPurpose)
+        Self(name)
     }
 
     /// The purpose's name.
     #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
+    pub const fn as_str(&self) -> &'static str {
+        self.0
     }
 
     const fn shaped(name: &str) -> bool {
@@ -335,18 +334,6 @@ mod tests {
         );
     }
 
-    /// A purpose fixed in the source is the purpose the same name makes when the application
-    /// runs.
-    #[test]
-    fn a_constant_purpose_is_the_purpose_of_the_same_name() {
-        const DELETING: Purpose = Purpose::from_static("delete_account-2");
-        const SIGNING_IN: Purpose = Purpose::sign_in();
-
-        assert_eq!(DELETING, Purpose::new("delete_account-2").unwrap());
-        assert_eq!(DELETING.as_str(), "delete_account-2");
-        assert_eq!(SIGNING_IN, Purpose::new("sign-in").unwrap());
-    }
-
     #[test]
     #[should_panic(expected = "a purpose is 1 to 64 lowercase ASCII letters")]
     fn a_misnamed_purpose_outside_a_constant_panics() {
@@ -355,13 +342,13 @@ mod tests {
 
     #[test]
     fn purposes_are_short_lowercase_names() {
-        assert_eq!(Purpose::sign_in().as_str(), "sign-in");
-        assert_eq!(Purpose::new("delete_account-2").unwrap().as_str(), "delete_account-2");
-        assert!(Purpose::new(&"a".repeat(64)).is_ok());
+        const DELETING: Purpose = Purpose::from_static("delete_account-2");
+        const SIGNING_IN: Purpose = Purpose::sign_in();
 
-        for name in ["", "Sign-in", "sign in", "sign.in", "sígn", &"a".repeat(65)] {
-            assert_eq!(Purpose::new(name), Err(InvalidPurpose), "{name:?}");
-        }
+        assert_eq!(SIGNING_IN.as_str(), "sign-in");
+        assert_eq!(DELETING.as_str(), "delete_account-2");
+        assert_eq!(DELETING, Purpose::from_static("delete_account-2"));
+        assert_ne!(DELETING, SIGNING_IN);
     }
 
     proptest! {
@@ -406,18 +393,17 @@ mod tests {
         }
 
         /// A name is a purpose exactly when it is 1 to 64 lowercase letters, digits, hyphens or
-        /// underscores, and the constant and the checked constructor agree on every name.
+        /// underscores, and a purpose keeps the name it was given.
         #[test]
-        fn both_ways_of_naming_a_purpose_accept_the_same_names(name in "[a-z0-9_-]{0,70}|[a-zA-Z0-9_ .-]{1,12}|\\PC{0,12}") {
+        fn only_short_lowercase_names_are_purposes(name in "[a-z0-9_-]{0,70}|[a-zA-Z0-9_ .-]{1,12}|\\PC{0,12}") {
             let shaped = (1..=64).contains(&name.len())
                 && name.chars().all(|c| matches!(c, 'a'..='z' | '0'..='9' | '-' | '_'));
             let fixed: &'static str = Box::leak(name.clone().into_boxed_str());
-            let constant = std::panic::catch_unwind(|| Purpose::from_static(fixed));
+            let purpose = std::panic::catch_unwind(|| Purpose::from_static(fixed));
 
-            prop_assert_eq!(Purpose::new(&name).is_ok(), shaped);
-            prop_assert_eq!(constant.is_ok(), shaped);
+            prop_assert_eq!(purpose.is_ok(), shaped);
             if shaped {
-                prop_assert_eq!(constant.unwrap(), Purpose::new(&name).unwrap());
+                prop_assert_eq!(purpose.unwrap().as_str(), name);
             }
         }
 

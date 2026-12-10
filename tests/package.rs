@@ -6,7 +6,7 @@
 mod common;
 
 use common::{configure, create};
-use email_code_for_laravel::{Email, EmailCodeConfig, EmailCodes, Issue, Purpose, Rejection, SubmittedLink, Verdict};
+use email_code_for_laravel::{Email, EmailCodeConfig, EmailCodes, Issue, Purpose, Rejection, Verdict};
 use laravel::db;
 use laravel::testing::prelude::*;
 
@@ -43,7 +43,7 @@ async fn a_code_signs_in_once_and_only_its_hash_is_stored(app: Application) -> l
 
     let typed = format!(" {} ", challenge.code.expose().to_lowercase());
     let verdict = codes.verify_code(&ada(), &sign_in, &typed).await?;
-    assert_eq!(common::accepted(verdict), Some((ada(), sign_in.clone())));
+    assert_eq!(common::accepted(verdict), Some((ada(), sign_in)));
 
     assert_eq!(
         codes.verify_code(&ada(), &sign_in, &typed).await?,
@@ -65,7 +65,7 @@ async fn a_code_is_only_good_for_its_own_address_and_purpose(app: Application) -
     let challenge = send(&codes, &ada()).await;
     let code = challenge.code.expose();
     let grace = Email::parse("grace@example.test").unwrap();
-    let deleting = Purpose::new("delete-account").unwrap();
+    let deleting = Purpose::from_static("delete-account");
 
     assert_eq!(
         codes.verify_code(&grace, &Purpose::sign_in(), code).await?,
@@ -171,7 +171,7 @@ async fn an_address_gets_five_emails_an_hour_and_others_are_unaffected(app: Appl
         Some(5)
     );
     send(&codes, &Email::parse("grace@example.test").unwrap()).await;
-    let deleting = Purpose::new("delete-account").unwrap();
+    let deleting = Purpose::from_static("delete-account");
     assert!(matches!(codes.issue(&ada(), &deleting).await?, Issue::Sent(_)));
 
     Ok(())
@@ -202,17 +202,12 @@ async fn a_link_signs_in_once_and_closes_the_code() -> laravel::Result<()> {
         let challenge = send(&codes, &ada()).await;
         let link = challenge.link.expect("links are on");
 
-        let verdict = codes
-            .verify_link(&SubmittedLink::deliberate(link.expose()), &Purpose::sign_in())
-            .await?;
-        assert_eq!(common::accepted(verdict), Some((ada(), Purpose::sign_in())));
-
+        let sign_in = Purpose::sign_in();
         assert_eq!(
-            codes
-                .verify_link(&SubmittedLink::deliberate(link.expose()), &Purpose::sign_in())
-                .await?,
-            rejected(Rejection::Wrong)
+            common::post_link(&app, &codes, &sign_in, link.expose()).await,
+            Some((ada(), sign_in))
         );
+        assert_eq!(common::post_link(&app, &codes, &sign_in, link.expose()).await, None);
         assert_eq!(
             codes
                 .verify_code(&ada(), &Purpose::sign_in(), challenge.code.expose())
@@ -236,24 +231,15 @@ async fn the_code_and_link_can_each_work_once() -> laravel::Result<()> {
         let challenge = send(&codes, &ada()).await;
         let link = challenge.link.expect("links are on");
 
-        assert!(
-            codes
-                .verify_link(&SubmittedLink::deliberate(link.expose()), &Purpose::sign_in())
-                .await?
-                .is_accepted()
-        );
+        let sign_in = Purpose::sign_in();
+        assert!(common::post_link(&app, &codes, &sign_in, link.expose()).await.is_some());
         assert!(
             codes
                 .verify_code(&ada(), &Purpose::sign_in(), challenge.code.expose())
                 .await?
                 .is_accepted()
         );
-        assert!(
-            !codes
-                .verify_link(&SubmittedLink::deliberate(link.expose()), &Purpose::sign_in())
-                .await?
-                .is_accepted()
-        );
+        assert_eq!(common::post_link(&app, &codes, &sign_in, link.expose()).await, None);
 
         Ok(())
     })
@@ -284,10 +270,8 @@ async fn a_new_email_closes_a_link_whose_code_was_already_used() -> laravel::Res
         send(&codes, &ada()).await;
 
         assert_eq!(
-            codes
-                .verify_link(&SubmittedLink::deliberate(link.expose()), &Purpose::sign_in())
-                .await?,
-            rejected(Rejection::Wrong)
+            common::post_link(&app, &codes, &Purpose::sign_in(), link.expose()).await,
+            None
         );
 
         Ok(())
