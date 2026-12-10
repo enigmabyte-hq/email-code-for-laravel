@@ -52,6 +52,24 @@ impl Email {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// Whether `stored` is this address byte for byte. A database may find a row for an address
+    /// that its collation only treats as equal, so check the row an account lookup returns:
+    ///
+    /// ```
+    /// use email_code_for_laravel::Email;
+    ///
+    /// let email = Email::parse("bob@example.com")?;
+    ///
+    /// assert!(email.is_exactly("bob@example.com"));
+    /// assert!(!email.is_exactly("bob@exámple.com"));
+    /// assert!(!email.is_exactly("Bob@example.com"));
+    /// # Ok::<(), email_code_for_laravel::InvalidEmail>(())
+    /// ```
+    #[must_use]
+    pub fn is_exactly(&self, stored: &str) -> bool {
+        self.0 == stored
+    }
 }
 
 impl fmt::Display for Email {
@@ -119,6 +137,12 @@ impl VerifiedEmail {
     #[must_use]
     pub fn as_str(&self) -> &str {
         self.0.as_str()
+    }
+
+    /// Whether `stored` is this address byte for byte, as [`Email::is_exactly`].
+    #[must_use]
+    pub fn is_exactly(&self, stored: &str) -> bool {
+        self.0.is_exactly(stored)
     }
 
     /// The address.
@@ -290,6 +314,33 @@ mod tests {
                 prop_assert!(email.as_str().bytes().all(|c| c.is_ascii_graphic() && !c.is_ascii_uppercase()));
                 prop_assert_eq!(Email::parse(email.as_str()), Ok(email.clone()));
             }
+        }
+
+        /// A stored address is exactly this one only when every byte is the same: another case,
+        /// an accent, padding or a different address is not.
+        #[test]
+        fn only_the_same_bytes_are_exactly_the_address(
+            local in "[a-z0-9+_-]{1,10}",
+            domain in "[a-z0-9]{1,20}\\.[a-z]{2,6}",
+            stored in "\\PC{0,30}",
+            change in 0_usize..6,
+        ) {
+            let email = Email::parse(&format!("{local}@{domain}")).unwrap();
+            let verified = VerifiedEmail::new(email.clone());
+            let same = email.as_str();
+            let other = match change {
+                0 => same.to_uppercase(),
+                1 => format!("{same} "),
+                2 => format!(" {same}"),
+                3 => same.replacen('@', "\u{301}@", 1),
+                4 => format!("{same}\u{200b}"),
+                _ => stored,
+            };
+
+            prop_assert!(email.is_exactly(same));
+            prop_assert!(verified.is_exactly(same));
+            prop_assert_eq!(email.is_exactly(&other), other.as_bytes() == same.as_bytes());
+            prop_assert_eq!(verified.is_exactly(&other), other.as_bytes() == same.as_bytes());
         }
 
         /// Case and surrounding space never make two addresses out of one.

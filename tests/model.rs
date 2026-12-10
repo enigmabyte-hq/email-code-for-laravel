@@ -187,6 +187,11 @@ async fn parsed_addresses_find_only_their_own_user() {
             usize::from(folds_accents),
             "the users table's collation on {database:?} isn't the one this test expects"
         );
+        // Whatever the collation lets the lookup find, the row is not this address's own.
+        let typed = Email::parse("bob@gmail.com").unwrap();
+        for found in users_matching(typed.as_str()).await {
+            assert!(!typed.is_exactly(&found), "{found}");
+        }
 
         let mut checked = 0;
         for _ in 0..cases() {
@@ -208,12 +213,11 @@ async fn parsed_addresses_find_only_their_own_user() {
             }
 
             for email in [&first, &second] {
-                assert_eq!(
-                    users_matching(email.as_str()).await,
-                    vec![email.as_str().to_owned()],
-                    "{first} and {second}"
-                );
+                let found = users_matching(email.as_str()).await;
+                assert_eq!(found, vec![email.as_str().to_owned()], "{first} and {second}");
+                assert!(email.is_exactly(&found[0]));
             }
+            assert_eq!(first.is_exactly(second.as_str()), first == second);
             checked += 1;
         }
 
