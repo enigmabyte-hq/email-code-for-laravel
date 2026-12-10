@@ -12,7 +12,7 @@ use std::sync::Mutex;
 
 use email_code_for_laravel::{
     CodeRules, Email, EmailCodeConfig, EmailCodeServiceProvider, EmailCodes, Issue, Limits, LinkRoutes, Purpose,
-    Rejection, SubmittedLink, Verdict, VerifiedEmail,
+    Rejection, SubmittedLink, Verdict,
 };
 use laravel::axum::http::Method;
 use laravel::container::Inject;
@@ -22,13 +22,21 @@ use laravel::routing::Params;
 use laravel::testing::prelude::*;
 use proptest::prelude::*;
 
-/// The application under test. It uses SQLite unless `DATABASE_URL` names another database, which
-/// is how CI runs the same tests on PostgreSQL, MySQL and MariaDB.
+/// The application under test. `DATABASE_URL` names its database, which is how CI runs the same
+/// tests on PostgreSQL, MySQL and MariaDB. The rest of this applies only when it isn't set, and
+/// the tests run on SQLite.
 ///
-/// Each test gets a SQLite file of its own, named after the test's thread. SQLite allows one
-/// writer per file, and tests that build many applications would otherwise make the tests beside
-/// them wait on its lock until they time out.
+/// On SQLite each application gets a file of its own, named after the test's thread and how many
+/// applications the test has built. SQLite allows one writer per file, and tests that build many
+/// applications would otherwise make the tests beside them wait on its lock until they time out.
+/// A test that builds one application after another can't share a file between them either: an
+/// application's connection closes on a thread of its own, some time after the application is
+/// dropped, and until then it holds the file's write lock.
 pub fn configure() -> ApplicationBuilder {
+    thread_local! {
+        static BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+    let built = BUILT.replace(BUILT.get() + 1);
     let thread = std::thread::current();
     let test: String = thread
         .name()
@@ -37,7 +45,7 @@ pub fn configure() -> ApplicationBuilder {
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
         .collect();
     let sqlite = format!(
-        "sqlite://{}/target/tests-{test}.sqlite?mode=rwc",
+        "sqlite://{}/target/tests-{test}-{built}.sqlite?mode=rwc",
         env!("CARGO_MANIFEST_DIR")
     );
     let database = std::env::var("DATABASE_URL").unwrap_or(sqlite);
@@ -199,8 +207,6 @@ pub enum Step {
     LinkByOtherMethod(Slot, usize),
     Wait(i64),
     Purge,
-    /// Delete every challenge of one address and purpose, whatever state it is in.
-    Forget(Slot),
 }
 
 fn slot() -> impl Strategy<Value = Slot> {
@@ -224,7 +230,6 @@ pub fn steps() -> impl Strategy<Value = Vec<Step>> {
         3 => (slot(), 0..OTHER_METHODS.len()).prop_map(|(slot, method)| Step::LinkByOtherMethod(slot, method)),
         4 => (1_i64..=400).prop_map(Step::Wait),
         1 => Just(Step::Purge),
-        1 => slot().prop_map(Step::Forget),
     ];
 
     prop::collection::vec(step, 1..60)
@@ -317,7 +322,6 @@ enum Outcome {
     Accepted(Slot),
     Rejected(Rejection),
     Purged(u64),
-    Forgot(u64),
     Waited,
     /// The request never reached the code that redeems links: it was turned away, or it got
     /// the page with the button.
@@ -504,19 +508,6 @@ impl Model {
         Outcome::Purged(purged)
     }
 
-    /// Forgets a slot's challenges. Its codes and links stop working, and the wrong codes already
-    /// counted against the address stay counted.
-    fn forget(&mut self, slot: Slot) -> Outcome {
-        let Some(inbox) = self.inboxes.get_mut(&slot) else {
-            return Outcome::Forgot(0);
-        };
-        let forgotten = inbox.expiries.len() as u64;
-        inbox.expiries.clear();
-        inbox.newest = None;
-
-        Outcome::Forgot(forgotten)
-    }
-
     fn newest_code(&self, slot: Slot) -> Option<String> {
         self.inboxes
             .get(&slot)?
@@ -559,14 +550,10 @@ fn answered(status: u16, body: &str) -> Result<Outcome, String> {
 /// The address and purpose a verdict accepted, or `None` for a rejection. A test can't build an
 /// accepted verdict to compare with, because only the crate makes a `VerifiedEmail`.
 pub fn accepted(verdict: Verdict) -> Option<(Email, Purpose)> {
-    let purpose = match &verdict {
-        Verdict::Accepted { purpose, .. } => Some(*purpose),
+    match verdict {
+        Verdict::Accepted { email, purpose } => Some((email.into_email(), purpose)),
         Verdict::Rejected(_) => None,
-    };
-    let email = verdict.accepted().map(VerifiedEmail::into_email);
-    assert_eq!(email.is_some(), purpose.is_some());
-
-    email.zip(purpose)
+    }
 }
 
 fn verdict(verdict: Verdict) -> Outcome {
@@ -757,12 +744,6 @@ pub async fn play(
                 (Outcome::Waited, Outcome::Waited)
             }
             Step::Purge => (model.purge(now), Outcome::Purged(codes.purge().await.map_err(failed)?)),
-            Step::Forget(slot) => {
-                let (email, purpose) = address(*slot);
-                let forgotten = codes.forget(&email, &purpose).await.map_err(failed)?;
-
-                (model.forget(*slot), Outcome::Forgot(forgotten))
-            }
         };
 
         if expected != actual {

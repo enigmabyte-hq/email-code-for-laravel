@@ -67,10 +67,6 @@ pub struct EmailCodeConfig {
     /// Whether the scheduler deletes expired challenges every hour.
     #[env("EMAIL_CODE_PRUNE", default = true)]
     pub prune: bool,
-    /// The database connection that holds `email_code_challenges`. Unset, queries run on
-    /// whichever connection is the default where a method is called.
-    #[env("EMAIL_CODE_CONNECTION")]
-    pub connection: Option<String>,
     /// What each purpose sets differently, by the purpose's name.
     pub(crate) purposes: BTreeMap<&'static str, PurposeSettings>,
 }
@@ -143,9 +139,6 @@ pub enum InsecureConfig {
     /// No transaction would ever be run.
     #[error("EMAIL_CODE_TRANSACTION_ATTEMPTS must be at least 1")]
     TransactionAttempts,
-    /// The connection is named by an empty string.
-    #[error("EMAIL_CODE_CONNECTION is set but empty")]
-    ConnectionName,
     /// Too few possible codes for the attempts allowed.
     #[error(
         "the code can be guessed: {length} characters from an alphabet of {alphabet} with {attempts} attempts \
@@ -486,9 +479,6 @@ impl EmailCodeConfig {
 
         if self.transaction_attempts < 1 {
             return Err(InsecureConfig::TransactionAttempts);
-        }
-        if self.connection.as_deref().is_some_and(str::is_empty) {
-            return Err(InsecureConfig::ConnectionName);
         }
 
         Ok(())
@@ -832,21 +822,5 @@ mod tests {
             .validate(),
             Ok(())
         );
-        assert_eq!(
-            refusal(EmailCodeConfig {
-                connection: Some(String::new()),
-                ..defaults()
-            }),
-            InsecureConfig::ConnectionName
-        );
-        assert_eq!(
-            EmailCodeConfig {
-                connection: Some("accounts".to_owned()),
-                ..defaults()
-            }
-            .validate(),
-            Ok(())
-        );
-        assert_eq!(defaults().connection, None);
     }
 }
