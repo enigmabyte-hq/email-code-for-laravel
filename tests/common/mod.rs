@@ -22,13 +22,21 @@ use laravel::routing::Params;
 use laravel::testing::prelude::*;
 use proptest::prelude::*;
 
-/// The application under test. It uses SQLite unless `DATABASE_URL` names another database, which
-/// is how CI runs the same tests on PostgreSQL, MySQL and MariaDB.
+/// The application under test. `DATABASE_URL` names its database, which is how CI runs the same
+/// tests on PostgreSQL, MySQL and MariaDB. The rest of this applies only when it isn't set, and
+/// the tests run on SQLite.
 ///
-/// Each test gets a SQLite file of its own, named after the test's thread. SQLite allows one
-/// writer per file, and tests that build many applications would otherwise make the tests beside
-/// them wait on its lock until they time out.
+/// On SQLite each application gets a file of its own, named after the test's thread and how many
+/// applications the test has built. SQLite allows one writer per file, and tests that build many
+/// applications would otherwise make the tests beside them wait on its lock until they time out.
+/// A test that builds one application after another can't share a file between them either: an
+/// application's connection closes on a thread of its own, some time after the application is
+/// dropped, and until then it holds the file's write lock.
 pub fn configure() -> ApplicationBuilder {
+    thread_local! {
+        static BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+    let built = BUILT.replace(BUILT.get() + 1);
     let thread = std::thread::current();
     let test: String = thread
         .name()
@@ -37,7 +45,7 @@ pub fn configure() -> ApplicationBuilder {
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
         .collect();
     let sqlite = format!(
-        "sqlite://{}/target/tests-{test}.sqlite?mode=rwc",
+        "sqlite://{}/target/tests-{test}-{built}.sqlite?mode=rwc",
         env!("CARGO_MANIFEST_DIR")
     );
     let database = std::env::var("DATABASE_URL").unwrap_or(sqlite);
