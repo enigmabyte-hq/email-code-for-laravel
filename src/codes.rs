@@ -27,7 +27,21 @@ pub struct Challenge {
 }
 
 /// What came of asking for a challenge.
+///
+/// Dropping it without looking fails to compile under `deny(unused_must_use)`, and warns
+/// otherwise:
+///
+/// ```compile_fail
+/// #![deny(unused_must_use)]
+/// use email_code_for_laravel::{Email, EmailCodes, Purpose};
+///
+/// async fn send(codes: &EmailCodes, email: &Email) -> laravel::Result<()> {
+///     codes.issue(email, &Purpose::sign_in()).await?;
+///     Ok(())
+/// }
+/// ```
 #[derive(Debug)]
+#[must_use = "a challenge that was sent holds the code to email, and a throttled one says how long to wait"]
 pub enum Issue {
     /// It was saved. Send it.
     Sent(Challenge),
@@ -59,7 +73,32 @@ impl Rejection {
 }
 
 /// Whether a code or link was accepted.
+///
+/// Dropping it without looking fails to compile under `deny(unused_must_use)`, and warns
+/// otherwise:
+///
+/// ```compile_fail
+/// #![deny(unused_must_use)]
+/// use email_code_for_laravel::{Email, EmailCodes, Purpose};
+///
+/// async fn verify(codes: &EmailCodes, email: &Email, typed: &str) -> laravel::Result<()> {
+///     codes.verify_code(email, &Purpose::sign_in(), typed).await?;
+///     Ok(())
+/// }
+/// ```
+///
+/// The same function compiles once it looks at the verdict:
+///
+/// ```
+/// #![deny(unused_must_use)]
+/// use email_code_for_laravel::{Email, EmailCodes, Purpose};
+///
+/// async fn verify(codes: &EmailCodes, email: &Email, typed: &str) -> laravel::Result<bool> {
+///     Ok(codes.verify_code(email, &Purpose::sign_in(), typed).await?.is_accepted())
+/// }
+/// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[must_use = "the verdict says whether the code or link was accepted"]
 pub enum Verdict {
     /// It was, and can't be used again. The address and purpose are the ones it was issued for.
     Accepted {
