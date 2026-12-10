@@ -255,6 +255,14 @@ impl EmailCodes {
     ///
     /// The newest challenge is locked while it is checked, so racing guesses are counted one at a
     /// time and can't get more tries than allowed, and a code can't be redeemed twice.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error, and checks nothing, when it is called inside a database transaction the
+    /// caller opened, such as in a `db::transaction` closure. Call it outside the transaction, or
+    /// turn on [`join_transactions`](EmailCodeConfig::join_transactions)
+    /// (`EMAIL_CODE_JOIN_TRANSACTIONS=true`) if that transaction always commits after a rejected
+    /// code. Also fails when the database or the cache store does.
     pub async fn verify_code(&self, email: &Email, purpose: &Purpose, input: &str) -> laravel::Result<Verdict> {
         let now = laravel::now().timestamp().as_second();
         let typed = Code::from_input(input, &self.config);

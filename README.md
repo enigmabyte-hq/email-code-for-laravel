@@ -136,6 +136,10 @@ pub async fn verify(codes: Inject<EmailCodes>, form: Valid<EnterCode>) -> larave
 }
 ```
 
+Call `verify_code` outside any database transaction of your own. Inside one, such as a `db::transaction` closure or a middleware that wraps the request in a transaction, it returns an error and checks nothing. [Configuration](#configuration) says how to change that.
+
+`email` in an accepted verdict is a `VerifiedEmail`, a type only `verify_code` and `verify_link` make. If the function that signs a person in takes a `&VerifiedEmail`, it can't be called with an address that was only typed into a form.
+
 ## Magic links
 
 Set `EMAIL_CODE_LINKS=true` and each challenge also carries `challenge.link`, a token to put in a URL of your own:
