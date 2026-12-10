@@ -43,13 +43,7 @@ async fn a_code_signs_in_once_and_only_its_hash_is_stored(app: Application) -> l
 
     let typed = format!(" {} ", challenge.code.expose().to_lowercase());
     let verdict = codes.verify_code(&ada(), &sign_in, &typed).await?;
-    assert_eq!(
-        verdict,
-        Verdict::Accepted {
-            email: ada(),
-            purpose: sign_in.clone()
-        }
-    );
+    assert_eq!(common::accepted(verdict), Some((ada(), sign_in.clone())));
 
     assert_eq!(
         codes.verify_code(&ada(), &sign_in, &typed).await?,
@@ -211,13 +205,7 @@ async fn a_link_signs_in_once_and_closes_the_code() -> laravel::Result<()> {
         let verdict = codes
             .verify_link(&SubmittedLink::deliberate(link.expose()), &Purpose::sign_in())
             .await?;
-        assert_eq!(
-            verdict,
-            Verdict::Accepted {
-                email: ada(),
-                purpose: Purpose::sign_in()
-            }
-        );
+        assert_eq!(common::accepted(verdict), Some((ada(), Purpose::sign_in())));
 
         assert_eq!(
             codes
@@ -385,4 +373,86 @@ async fn a_challenge_from_before_its_limit_was_recorded_uses_the_service_limit(
     );
 
     Ok(())
+}
+
+async fn attempts_counted() -> laravel::Result<Option<i64>> {
+    db::query!("SELECT attempts FROM email_code_challenges ORDER BY id DESC LIMIT 1")
+        .scalar::<i64>()
+        .await
+}
+
+/// A code is checked in a transaction of the crate's own, so that a wrong code stays counted
+/// whatever the caller does next. Inside a transaction of the caller's it isn't checked at all.
+#[laravel::test(app = create)]
+async fn a_code_is_not_checked_inside_the_callers_transaction(app: Application) -> laravel::Result<()> {
+    let codes = app.resolve::<EmailCodes>().await;
+    let sign_in = Purpose::sign_in();
+    let challenge = send(&codes, &ada()).await;
+
+    for typed in ["not it", challenge.code.expose()] {
+        let error = db::transaction(async |_| codes.verify_code(&ada(), &sign_in, typed).await)
+            .await
+            .expect_err("the code was checked inside a transaction")
+            .to_string();
+        assert!(error.contains("EMAIL_CODE_JOIN_TRANSACTIONS"), "{error}");
+    }
+
+    assert_eq!(attempts_counted().await?, Some(0));
+    assert!(
+        codes
+            .verify_code(&ada(), &sign_in, challenge.code.expose())
+            .await?
+            .is_accepted()
+    );
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn an_application_can_let_code_checks_join_its_transactions() -> laravel::Result<()> {
+    let app = configure().with_env("EMAIL_CODE_JOIN_TRANSACTIONS", "true").create();
+
+    app.scope(async || {
+        let codes = app.resolve::<EmailCodes>().await;
+        let sign_in = Purpose::sign_in();
+        let challenge = send(&codes, &ada()).await;
+
+        let verdict = db::transaction(async |_| codes.verify_code(&ada(), &sign_in, "not it").await).await?;
+        assert_eq!(verdict, rejected(Rejection::Wrong));
+        assert_eq!(attempts_counted().await?, Some(1));
+
+        let verdict =
+            db::transaction(async |_| codes.verify_code(&ada(), &sign_in, challenge.code.expose()).await).await?;
+        assert!(verdict.is_accepted());
+
+        Ok(())
+    })
+    .await
+}
+
+/// The refusal comes before anything else, so it is the same for an address that is out of
+/// wrong codes for the day.
+#[laravel::test]
+async fn an_address_out_of_wrong_codes_is_not_checked_inside_a_transaction_either() -> laravel::Result<()> {
+    let app = configure().with_env("EMAIL_CODE_WRONG_CODES_PER_DAY", "1").create();
+
+    app.scope(async || {
+        let codes = app.resolve::<EmailCodes>().await;
+        let sign_in = Purpose::sign_in();
+        send(&codes, &ada()).await;
+        assert_eq!(
+            codes.verify_code(&ada(), &sign_in, "not it").await?,
+            rejected(Rejection::Wrong)
+        );
+        assert_eq!(
+            codes.verify_code(&ada(), &sign_in, "not it").await?,
+            rejected(Rejection::LockedOut)
+        );
+
+        let checked = db::transaction(async |_| codes.verify_code(&ada(), &sign_in, "not it").await).await;
+        assert!(checked.is_err(), "{checked:?}");
+
+        Ok(())
+    })
+    .await
 }

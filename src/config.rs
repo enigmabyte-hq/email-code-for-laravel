@@ -14,6 +14,8 @@ pub const MINIMUM_SAFETY_FACTOR: u128 = 1_000_000;
 pub const MAXIMUM_TTL: u32 = 86_400;
 
 /// The package's settings, read from the environment. Override any of them in `with_config`.
+// Each switch is its own environment variable.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Clone, Debug, PartialEq, Eq, Section)]
 pub struct EmailCodeConfig {
     /// Characters in a code.
@@ -51,6 +53,11 @@ pub struct EmailCodeConfig {
     /// a deadlock between racing requests. Each run starts over, so nothing is counted twice.
     #[env("EMAIL_CODE_TRANSACTION_ATTEMPTS", default = 5)]
     pub transaction_attempts: u32,
+    /// Whether a code may be checked inside a database transaction the caller opened. Off, such a
+    /// check is refused with an error. On, the check joins the caller's transaction, and a wrong
+    /// code is counted only if that transaction commits.
+    #[env("EMAIL_CODE_JOIN_TRANSACTIONS", default = false)]
+    pub join_transactions: bool,
     /// Whether the scheduler deletes expired challenges every hour.
     #[env("EMAIL_CODE_PRUNE", default = true)]
     pub prune: bool,
@@ -238,7 +245,118 @@ impl CodeRules<'_> {
     }
 }
 
+/// The settings that bound how long a challenge lasts and how often an address is emailed or may
+/// get a code wrong, in a form that can be a constant, so limits that would be refused at boot
+/// fail the build instead:
+///
+/// ```
+/// use email_code_for_laravel::Limits;
+///
+/// const LIMITS: Limits = Limits {
+///     ttl: 300,
+///     wrong_codes_per_day: 10,
+///     ..Limits::DEFAULT
+/// }
+/// .checked();
+/// ```
+///
+/// Turning off both the hourly send limit and the daily wrong-code limit would not compile:
+///
+/// ```compile_fail
+/// use email_code_for_laravel::Limits;
+///
+/// const LIMITS: Limits = Limits {
+///     sends_per_hour: 0,
+///     wrong_codes_per_day: 0,
+///     ..Limits::DEFAULT
+/// }
+/// .checked();
+/// ```
+///
+/// Nor would a challenge that lasts longer than a day:
+///
+/// ```compile_fail
+/// use email_code_for_laravel::Limits;
+///
+/// const LIMITS: Limits = Limits {
+///     ttl: 86_401,
+///     ..Limits::DEFAULT
+/// }
+/// .checked();
+/// ```
+///
+/// Put them into the settings with [`EmailCodeConfig::with_limits`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limits {
+    /// Seconds a code or link stays redeemable.
+    pub ttl: u32,
+    /// Seconds one address waits between two emails. 0 turns the wait off.
+    pub send_cooldown: u32,
+    /// Emails one address may be sent per hour. 0 turns the cap off.
+    pub sends_per_hour: u32,
+    /// Wrong codes one address may get per day, across all its challenges. 0 turns the cap off.
+    pub wrong_codes_per_day: u32,
+}
+
+impl Limits {
+    /// The limits the package uses when nothing is set, checked when the crate is compiled.
+    pub const DEFAULT: Self = Self {
+        ttl: 900,
+        send_cooldown: 30,
+        sends_per_hour: 5,
+        wrong_codes_per_day: 25,
+    }
+    .checked();
+
+    /// Refuses a time to live of zero or over a day, and limits with both the hourly send limit
+    /// and the daily wrong-code limit off.
+    pub const fn check(&self) -> Result<(), InsecureConfig> {
+        if self.ttl < 1 || self.ttl > MAXIMUM_TTL {
+            return Err(InsecureConfig::Ttl);
+        }
+        if self.sends_per_hour == 0 && self.wrong_codes_per_day == 0 {
+            return Err(InsecureConfig::Unlimited);
+        }
+
+        Ok(())
+    }
+
+    /// The same limits, or a panic naming what is wrong with them. In a `const` that panic is a
+    /// compile error.
+    #[must_use]
+    pub const fn checked(self) -> Self {
+        match self.check() {
+            Ok(()) => self,
+            Err(InsecureConfig::Ttl) => panic!("the time to live must be between 1 second and a day"),
+            Err(_) => panic!("the hourly send limit and the daily wrong-code limit can't both be 0"),
+        }
+    }
+}
+
 impl EmailCodeConfig {
+    /// These settings with the time to live, send limits and wrong-code limit taken from `limits`.
+    #[must_use]
+    pub fn with_limits(self, limits: Limits) -> Self {
+        Self {
+            ttl: limits.ttl,
+            send_cooldown: limits.send_cooldown,
+            sends_per_hour: limits.sends_per_hour,
+            wrong_codes_per_day: limits.wrong_codes_per_day,
+            ..self
+        }
+    }
+
+    /// The part of these settings that bounds time, emails and wrong codes.
+    #[must_use]
+    pub fn limits(&self) -> Limits {
+        Limits {
+            ttl: self.ttl,
+            send_cooldown: self.send_cooldown,
+            sends_per_hour: self.sends_per_hour,
+            wrong_codes_per_day: self.wrong_codes_per_day,
+        }
+    }
+
     /// These settings with the alphabet, code length and attempts taken from `rules`.
     #[must_use]
     pub fn with_rules(self, rules: CodeRules<'_>) -> Self {
@@ -264,15 +382,10 @@ impl EmailCodeConfig {
     /// provider runs this at boot, so an application with such settings doesn't start.
     pub fn validate(&self) -> Result<(), InsecureConfig> {
         self.rules().check()?;
+        self.limits().check()?;
 
-        if !(1..=MAXIMUM_TTL).contains(&self.ttl) {
-            return Err(InsecureConfig::Ttl);
-        }
         if self.transaction_attempts < 1 {
             return Err(InsecureConfig::TransactionAttempts);
-        }
-        if self.sends_per_hour == 0 && self.wrong_codes_per_day == 0 {
-            return Err(InsecureConfig::Unlimited);
         }
 
         Ok(())
@@ -334,6 +447,43 @@ mod tests {
                 Err(other) => prop_assert!(false, "unexpected refusal: {other}"),
             }
         }
+    }
+
+    proptest! {
+        /// Limits pass exactly when the time to live is 1 second to a day and at least one of
+        /// the hourly send limit and the daily wrong-code limit is on. Settings that take them
+        /// pass or fail the same way, and give them back unchanged.
+        #[test]
+        fn limits_pass_exactly_when_they_bound_time_and_guesses(
+            ttl in prop_oneof![0_u32..=3, 86_398_u32..=86_402, any::<u32>()],
+            send_cooldown in prop_oneof![Just(0_u32), any::<u32>()],
+            sends_per_hour in prop_oneof![2 => Just(0_u32), 1 => any::<u32>()],
+            wrong_codes_per_day in prop_oneof![2 => Just(0_u32), 1 => any::<u32>()],
+        ) {
+            let limits = Limits { ttl, send_cooldown, sends_per_hour, wrong_codes_per_day };
+            let expected = if ttl == 0 || ttl > 86_400 {
+                Err(InsecureConfig::Ttl)
+            } else if sends_per_hour == 0 && wrong_codes_per_day == 0 {
+                Err(InsecureConfig::Unlimited)
+            } else {
+                Ok(())
+            };
+            let config = EmailCodeConfig::default().with_limits(limits);
+
+            prop_assert_eq!(limits.check(), expected.clone());
+            prop_assert_eq!(config.validate(), expected.clone());
+            prop_assert_eq!(config.limits(), limits);
+            prop_assert_eq!(std::panic::catch_unwind(|| limits.checked()).is_ok(), expected.is_ok());
+        }
+    }
+
+    #[test]
+    fn the_default_limits_are_the_ones_the_environment_defaults_to() {
+        assert_eq!(EmailCodeConfig::default().limits(), Limits::DEFAULT);
+        assert_eq!(
+            EmailCodeConfig::default().with_limits(Limits::DEFAULT),
+            EmailCodeConfig::default()
+        );
     }
 
     #[test]

@@ -1,5 +1,6 @@
 //! Who a challenge is for and what it lets them do.
 
+use std::borrow::Cow;
 use std::fmt;
 
 /// An email address in the one form the crate compares and stores: ASCII, lowercase, with an
@@ -52,6 +53,24 @@ impl Email {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// Whether `stored` is this address byte for byte. A database may find a row for an address
+    /// that its collation only treats as equal, so check the row an account lookup returns:
+    ///
+    /// ```
+    /// use email_code_for_laravel::Email;
+    ///
+    /// let email = Email::parse("bob@example.com")?;
+    ///
+    /// assert!(email.is_exactly("bob@example.com"));
+    /// assert!(!email.is_exactly("bob@exámple.com"));
+    /// assert!(!email.is_exactly("Bob@example.com"));
+    /// # Ok::<(), email_code_for_laravel::InvalidEmail>(())
+    /// ```
+    #[must_use]
+    pub fn is_exactly(&self, stored: &str) -> bool {
+        self.0 == stored
+    }
 }
 
 impl fmt::Display for Email {
@@ -60,10 +79,108 @@ impl fmt::Display for Email {
     }
 }
 
+/// An address whose owner redeemed a code or link sent to it. Only
+/// [`verify_code`](crate::EmailCodes::verify_code) and
+/// [`verify_link`](crate::EmailCodes::verify_link) make one, inside
+/// [`Verdict::Accepted`](crate::Verdict::Accepted).
+///
+/// Take it as the argument of the function that signs a person in, and that function can only be
+/// called with an address that was checked:
+///
+/// ```
+/// use email_code_for_laravel::{Email, EmailCodes, Purpose, Verdict, VerifiedEmail};
+///
+/// async fn sign_in(email: &VerifiedEmail) -> laravel::Result<()> {
+///     // Find or create the account for `email.as_str()` and start the session.
+///     Ok(())
+/// }
+///
+/// async fn verify(codes: &EmailCodes, email: &Email, typed: &str) -> laravel::Result<()> {
+///     if let Verdict::Accepted { email, .. } = codes.verify_code(email, &Purpose::sign_in(), typed).await? {
+///         sign_in(&email).await?;
+///     }
+///     Ok(())
+/// }
+/// ```
+///
+/// An address that was only parsed is not accepted there:
+///
+/// ```compile_fail,E0308
+/// use email_code_for_laravel::{Email, VerifiedEmail};
+///
+/// async fn sign_in(email: &VerifiedEmail) -> laravel::Result<()> {
+///     Ok(())
+/// }
+///
+/// async fn verify(email: &Email) -> laravel::Result<()> {
+///     sign_in(email).await
+/// }
+/// ```
+///
+/// And an application can't make one from an address itself:
+///
+/// ```compile_fail,E0423
+/// use email_code_for_laravel::{Email, VerifiedEmail};
+///
+/// fn verified(email: Email) -> VerifiedEmail {
+///     VerifiedEmail(email)
+/// }
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct VerifiedEmail(Email);
+
+impl VerifiedEmail {
+    pub(crate) fn new(email: Email) -> Self {
+        Self(email)
+    }
+
+    /// The normalised address.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+
+    /// Whether `stored` is this address byte for byte, as [`Email::is_exactly`].
+    #[must_use]
+    pub fn is_exactly(&self, stored: &str) -> bool {
+        self.0.is_exactly(stored)
+    }
+
+    /// The address.
+    #[must_use]
+    pub fn email(&self) -> &Email {
+        &self.0
+    }
+
+    /// The address, without the record that it was verified.
+    #[must_use]
+    pub fn into_email(self) -> Email {
+        self.0
+    }
+}
+
+impl fmt::Display for VerifiedEmail {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl PartialEq<Email> for VerifiedEmail {
+    fn eq(&self, other: &Email) -> bool {
+        self.0 == *other
+    }
+}
+
+impl PartialEq<VerifiedEmail> for Email {
+    fn eq(&self, other: &VerifiedEmail) -> bool {
+        *self == other.0
+    }
+}
+
 /// What redeeming a challenge allows, such as signing in or confirming an account deletion. A code
 /// sent for one purpose is never accepted for another.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct Purpose(String);
+pub struct Purpose(Cow<'static, str>);
 
 /// The input wasn't usable as a purpose.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -73,24 +190,67 @@ pub struct InvalidPurpose;
 impl Purpose {
     /// Signing in.
     #[must_use]
-    pub fn sign_in() -> Self {
-        Self("sign-in".to_owned())
+    pub const fn sign_in() -> Self {
+        Self::from_static("sign-in")
     }
 
-    /// A purpose of your own, such as `delete-account`.
-    pub fn new(name: &str) -> Result<Self, InvalidPurpose> {
-        let shaped = (1..=64).contains(&name.len())
-            && name
-                .bytes()
-                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-' || c == b'_');
+    /// A purpose of your own that is fixed in the source, such as `delete-account`. In a `const`
+    /// a misnamed one is a compile error:
+    ///
+    /// ```
+    /// use email_code_for_laravel::Purpose;
+    ///
+    /// const DELETING: Purpose = Purpose::from_static("delete-account");
+    /// ```
+    ///
+    /// ```compile_fail
+    /// use email_code_for_laravel::Purpose;
+    ///
+    /// const DELETING: Purpose = Purpose::from_static("Delete Account");
+    /// ```
+    ///
+    /// # Panics
+    ///
+    /// Panics when the name isn't 1 to 64 lowercase ASCII letters, digits, hyphens or underscores.
+    #[must_use]
+    pub const fn from_static(name: &'static str) -> Self {
+        assert!(
+            Self::shaped(name),
+            "a purpose is 1 to 64 lowercase ASCII letters, digits, hyphens or underscores"
+        );
 
-        shaped.then(|| Self(name.to_owned())).ok_or(InvalidPurpose)
+        Self(Cow::Borrowed(name))
+    }
+
+    /// A purpose whose name is only known when the application runs.
+    pub fn new(name: &str) -> Result<Self, InvalidPurpose> {
+        Self::shaped(name)
+            .then(|| Self(Cow::Owned(name.to_owned())))
+            .ok_or(InvalidPurpose)
     }
 
     /// The purpose's name.
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+
+    const fn shaped(name: &str) -> bool {
+        let name = name.as_bytes();
+        if name.is_empty() || name.len() > 64 {
+            return false;
+        }
+
+        let mut index = 0;
+        while index < name.len() {
+            let c = name[index];
+            if !(c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-' || c == b'_') {
+                return false;
+            }
+            index += 1;
+        }
+
+        true
     }
 }
 
@@ -175,6 +335,24 @@ mod tests {
         );
     }
 
+    /// A purpose fixed in the source is the purpose the same name makes when the application
+    /// runs.
+    #[test]
+    fn a_constant_purpose_is_the_purpose_of_the_same_name() {
+        const DELETING: Purpose = Purpose::from_static("delete_account-2");
+        const SIGNING_IN: Purpose = Purpose::sign_in();
+
+        assert_eq!(DELETING, Purpose::new("delete_account-2").unwrap());
+        assert_eq!(DELETING.as_str(), "delete_account-2");
+        assert_eq!(SIGNING_IN, Purpose::new("sign-in").unwrap());
+    }
+
+    #[test]
+    #[should_panic(expected = "a purpose is 1 to 64 lowercase ASCII letters")]
+    fn a_misnamed_purpose_outside_a_constant_panics() {
+        let _ = Purpose::from_static("Delete Account");
+    }
+
     #[test]
     fn purposes_are_short_lowercase_names() {
         assert_eq!(Purpose::sign_in().as_str(), "sign-in");
@@ -197,6 +375,49 @@ mod tests {
                 prop_assert!(email.as_str().len() <= 254);
                 prop_assert!(email.as_str().bytes().all(|c| c.is_ascii_graphic() && !c.is_ascii_uppercase()));
                 prop_assert_eq!(Email::parse(email.as_str()), Ok(email.clone()));
+            }
+        }
+
+        /// A stored address is exactly this one only when every byte is the same: another case,
+        /// an accent, padding or a different address is not.
+        #[test]
+        fn only_the_same_bytes_are_exactly_the_address(
+            local in "[a-z0-9+_-]{1,10}",
+            domain in "[a-z0-9]{1,20}\\.[a-z]{2,6}",
+            stored in "\\PC{0,30}",
+            change in 0_usize..6,
+        ) {
+            let email = Email::parse(&format!("{local}@{domain}")).unwrap();
+            let verified = VerifiedEmail::new(email.clone());
+            let same = email.as_str();
+            let other = match change {
+                0 => same.to_uppercase(),
+                1 => format!("{same} "),
+                2 => format!(" {same}"),
+                3 => same.replacen('@', "\u{301}@", 1),
+                4 => format!("{same}\u{200b}"),
+                _ => stored,
+            };
+
+            prop_assert!(email.is_exactly(same));
+            prop_assert!(verified.is_exactly(same));
+            prop_assert_eq!(email.is_exactly(&other), other.as_bytes() == same.as_bytes());
+            prop_assert_eq!(verified.is_exactly(&other), other.as_bytes() == same.as_bytes());
+        }
+
+        /// A name is a purpose exactly when it is 1 to 64 lowercase letters, digits, hyphens or
+        /// underscores, and the constant and the checked constructor agree on every name.
+        #[test]
+        fn both_ways_of_naming_a_purpose_accept_the_same_names(name in "[a-z0-9_-]{0,70}|[a-zA-Z0-9_ .-]{1,12}|\\PC{0,12}") {
+            let shaped = (1..=64).contains(&name.len())
+                && name.chars().all(|c| matches!(c, 'a'..='z' | '0'..='9' | '-' | '_'));
+            let fixed: &'static str = Box::leak(name.clone().into_boxed_str());
+            let constant = std::panic::catch_unwind(|| Purpose::from_static(fixed));
+
+            prop_assert_eq!(Purpose::new(&name).is_ok(), shaped);
+            prop_assert_eq!(constant.is_ok(), shaped);
+            if shaped {
+                prop_assert_eq!(constant.unwrap(), Purpose::new(&name).unwrap());
             }
         }
 

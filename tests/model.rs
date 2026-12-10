@@ -5,7 +5,9 @@
 
 mod common;
 
-use email_code_for_laravel::{Challenge, Email, EmailCodes, Issue, Purpose, Rejection, SubmittedLink, Verdict};
+use email_code_for_laravel::{
+    Challenge, Email, EmailCodes, Issue, Purpose, Rejection, SubmittedLink, Verdict, VerifiedEmail,
+};
 use laravel::db::{self, values};
 use laravel::foundation::ApplicationBuilder;
 use proptest::prelude::*;
@@ -141,13 +143,7 @@ async fn look_alike_addresses_never_share_a_challenge() {
                 "{first} and {second}"
             );
             let verdict = codes.verify_code(&first, &sign_in, code).await.unwrap();
-            assert_eq!(
-                verdict,
-                Verdict::Accepted {
-                    email: first.clone(),
-                    purpose: sign_in.clone()
-                }
-            );
+            assert_eq!(common::accepted(verdict), Some((first.clone(), sign_in.clone())));
         }
 
         assert!(
@@ -191,6 +187,12 @@ async fn parsed_addresses_find_only_their_own_user() {
             usize::from(folds_accents),
             "the users table's collation on {database:?} isn't the one this test expects"
         );
+        // Whatever the collation lets the lookup find, the row is not this address's own.
+        let typed = Email::parse("bob@gmail.com").unwrap();
+        for found in users_matching(typed.as_str()).await {
+            assert!(!typed.is_exactly(&found), "{found}");
+            assert_ne!(typed.as_str(), found);
+        }
 
         let mut checked = 0;
         for _ in 0..cases() {
@@ -212,18 +214,28 @@ async fn parsed_addresses_find_only_their_own_user() {
             }
 
             for email in [&first, &second] {
-                assert_eq!(
-                    users_matching(email.as_str()).await,
-                    vec![email.as_str().to_owned()],
-                    "{first} and {second}"
-                );
+                let found = users_matching(email.as_str()).await;
+                assert_eq!(found, vec![email.as_str().to_owned()], "{first} and {second}");
+                assert!(email.is_exactly(&found[0]));
+                assert_eq!(email.as_str(), found[0]);
             }
+            assert_eq!(first.is_exactly(second.as_str()), first == second);
             checked += 1;
         }
 
         assert!(checked > cases() / 4, "only {checked} pairs were checked");
     })
     .await;
+}
+
+/// A verified address reads as the address it was checked for, however it is asked.
+fn verified_is(verified: &VerifiedEmail, email: &Email) {
+    assert_eq!(verified, email);
+    assert_eq!(email, verified);
+    assert_eq!(verified.email(), email);
+    assert_eq!(verified.as_str(), email.as_str());
+    assert_eq!(verified.to_string(), email.to_string());
+    assert_eq!(verified.clone().into_email(), *email);
 }
 
 /// What goes into the table comes back unchanged on every database: addresses of any length with
@@ -260,7 +272,24 @@ async fn links_return_the_exact_address_and_purpose_on_every_database() {
                 .verify_link(&SubmittedLink::deliberate(link.expose()), &purpose)
                 .await
                 .unwrap();
-            assert_eq!(verdict, Verdict::Accepted { email, purpose });
+            let Verdict::Accepted {
+                email: by_link,
+                purpose: for_purpose,
+            } = verdict
+            else {
+                panic!("the link for {email} was rejected: {verdict:?}")
+            };
+            assert_eq!(for_purpose, purpose);
+            verified_is(&by_link, &email);
+
+            // The code of a second challenge proves the same address.
+            let code = sent(&codes, &email, &purpose).await.code;
+            let verdict = codes.verify_code(&email, &purpose, code.expose()).await.unwrap();
+            let Verdict::Accepted { email: by_code, .. } = verdict else {
+                panic!("the code for {email} was rejected: {verdict:?}")
+            };
+            verified_is(&by_code, &email);
+            assert_eq!(by_code, by_link);
         }
 
         assert!(parsed > cases() / 2, "only {parsed} addresses parsed");
