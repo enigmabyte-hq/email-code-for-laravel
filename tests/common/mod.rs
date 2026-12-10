@@ -11,8 +11,8 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use email_code_for_laravel::{
-    Email, EmailCodeConfig, EmailCodeServiceProvider, EmailCodes, Issue, Limits, LinkRoutes, Purpose, Rejection,
-    SubmittedLink, Verdict, VerifiedEmail,
+    CodeRules, Email, EmailCodeConfig, EmailCodeServiceProvider, EmailCodes, Issue, Limits, LinkRoutes, Purpose,
+    Rejection, SubmittedLink, Verdict, VerifiedEmail,
 };
 use laravel::axum::http::Method;
 use laravel::container::Inject;
@@ -159,15 +159,10 @@ type Slot = (usize, usize);
 #[derive(Clone, Debug)]
 pub enum Step {
     Issue(Slot),
-    /// Send from a second service whose settings allow more wrong codes, as an application that
-    /// uses `with_config` for one purpose might.
-    IssueElsewhere(Slot),
     /// Type the code from the newest email.
     RightCode(Slot),
     /// Type a code that differs from the newest email's in one character.
     WrongCode(Slot),
-    /// Type a wrong code into the second service. The challenge keeps the limit it was sent with.
-    WrongCodeElsewhere(Slot),
     /// Type something that isn't shaped like a code.
     Gibberish(Slot),
     /// Type the newest code, or one a character off, inside a database transaction that the
@@ -215,10 +210,8 @@ fn slot() -> impl Strategy<Value = Slot> {
 pub fn steps() -> impl Strategy<Value = Vec<Step>> {
     let step = prop_oneof![
         4 => slot().prop_map(Step::Issue),
-        1 => slot().prop_map(Step::IssueElsewhere),
         3 => slot().prop_map(Step::RightCode),
         4 => slot().prop_map(Step::WrongCode),
-        2 => slot().prop_map(Step::WrongCodeElsewhere),
         1 => slot().prop_map(Step::Gibberish),
         2 => (slot(), any::<bool>()).prop_map(|(slot, right)| Step::CodeInTransaction { slot, right }),
         1 => slot().prop_map(Step::OlderCode),
@@ -237,12 +230,20 @@ pub fn steps() -> impl Strategy<Value = Vec<Step>> {
     prop::collection::vec(step, 1..60)
 }
 
-/// Settings to play under. The send limits are out of reach: they belong to the framework's rate
-/// limiter, and `tests/package.rs` checks that they are applied. The daily wrong-code cap is
-/// usually on and low, so the steps run into it, and the model restates how the rate limiter
-/// spends and returns it. Sometimes it is off, with an hourly send limit no case reaches, since
-/// one of the two must be on. Code checks may or may not join a transaction the caller opened.
-pub fn settings() -> impl Strategy<Value = EmailCodeConfig> {
+/// The settings a case is played under: what the application registers, and what that puts in
+/// force for each of the two purposes. The model reads the second, which is put together here
+/// field by field, not by the crate.
+#[derive(Clone, Debug)]
+pub struct Settings {
+    pub registered: EmailCodeConfig,
+    pub in_force: [EmailCodeConfig; 2],
+}
+
+/// What one purpose's settings are made from: attempts, time to live, links, each secret once,
+/// and wrong codes per day.
+type Dials = (u32, u32, bool, bool, u32);
+
+fn dials() -> impl Strategy<Value = Dials> {
     let wrong_codes_per_day = prop_oneof![1 => Just(0_u32), 4 => 2_u32..=12];
 
     (
@@ -251,31 +252,61 @@ pub fn settings() -> impl Strategy<Value = EmailCodeConfig> {
         any::<bool>(),
         any::<bool>(),
         wrong_codes_per_day,
-        any::<bool>(),
     )
-        .prop_map(
-            |(max_attempts, ttl, links, each_secret_once, wrong_codes_per_day, join_transactions)| {
-                let mut config = EmailCodeConfig::default();
-                config.code_length = 6;
-                email_code_for_laravel::DEFAULT_ALPHABET.clone_into(&mut config.alphabet);
-                config.max_attempts = max_attempts;
-                config.links = links;
-                config.each_secret_once = each_secret_once;
-                config.transaction_attempts = 5;
-                config.join_transactions = join_transactions;
-                config.prune = true;
+}
 
-                config.with_limits(
-                    Limits {
-                        ttl,
-                        send_cooldown: 0,
-                        sends_per_hour: if wrong_codes_per_day == 0 { 1_000 } else { 0 },
-                        wrong_codes_per_day,
-                    }
-                    .checked(),
-                )
-            },
-        )
+fn limits((_, ttl, _, _, wrong_codes_per_day): Dials) -> Limits {
+    Limits {
+        ttl,
+        send_cooldown: 0,
+        sends_per_hour: if wrong_codes_per_day == 0 { 1_000 } else { 0 },
+        wrong_codes_per_day,
+    }
+    .checked()
+}
+
+/// Settings to play under. The send limits are out of reach: they belong to the framework's rate
+/// limiter, and `tests/package.rs` checks that they are applied. The daily wrong-code cap is
+/// usually on and low, so the steps run into it, and the model restates how the rate limiter
+/// spends and returns it. Sometimes it is off, with an hourly send limit no case reaches, since
+/// one of the two must be on. Code checks may or may not join a transaction the caller opened.
+/// Half the time the second purpose has settings of its own.
+pub fn settings() -> impl Strategy<Value = Settings> {
+    (dials(), prop::option::of(dials()), any::<bool>()).prop_map(|(application, second_purpose, join_transactions)| {
+        let in_force = |dials: Dials| {
+            let (max_attempts, _, links, each_secret_once, _) = dials;
+            let mut config = EmailCodeConfig::default();
+            config.code_length = 6;
+            email_code_for_laravel::DEFAULT_ALPHABET.clone_into(&mut config.alphabet);
+            config.max_attempts = max_attempts;
+            config.links = links;
+            config.each_secret_once = each_secret_once;
+            config.transaction_attempts = 5;
+            config.join_transactions = join_transactions;
+            config.prune = true;
+
+            config.with_limits(limits(dials))
+        };
+
+        let mut registered = in_force(application);
+        if let Some(dials) = second_purpose {
+            let (max_attempts, _, links, each_secret_once, _) = dials;
+            let own = registered.purpose(FIXED_PURPOSES[1]);
+            own.rules = Some(CodeRules {
+                alphabet: email_code_for_laravel::DEFAULT_ALPHABET,
+                code_length: 6,
+                max_attempts,
+            });
+            own.limits = Some(limits(dials));
+            own.links = Some(links);
+            own.each_secret_once = Some(each_secret_once);
+        }
+
+        Settings {
+            registered,
+            in_force: [in_force(application), in_force(second_purpose.unwrap_or(application))],
+        }
+    })
 }
 
 /// What a step did, in terms the model and the service can be compared on.
@@ -304,7 +335,7 @@ struct Newest {
     link: Option<String>,
     expires_at: i64,
     attempts: u32,
-    /// Wrong codes allowed, from the settings of the service that sent it.
+    /// Wrong codes allowed, from the settings in force for its purpose.
     max_attempts: u32,
     code_open: bool,
     link_open: bool,
@@ -321,7 +352,8 @@ struct Inbox {
 
 #[derive(Debug)]
 struct Model {
-    settings: EmailCodeConfig,
+    /// The settings in force for each purpose.
+    settings: [EmailCodeConfig; 2],
     inboxes: BTreeMap<Slot, Inbox>,
     /// For each address and purpose with wrong codes against it, the nanosecond at which its
     /// daily allowance is whole again.
@@ -332,32 +364,33 @@ const DAY_IN_NANOSECONDS: i128 = 86_400 * 1_000_000_000;
 
 impl Model {
     /// How long one wrong code takes to come back: the day split evenly over the allowance.
-    fn one_wrong_code(&self) -> i128 {
-        (DAY_IN_NANOSECONDS / i128::from(self.settings.wrong_codes_per_day)).max(1)
+    fn one_wrong_code(&self, slot: Slot) -> i128 {
+        (DAY_IN_NANOSECONDS / i128::from(self.settings[slot.1].wrong_codes_per_day)).max(1)
     }
 
     /// Whether the address may have one more wrong code: counting it must not push the moment
     /// its allowance is whole again more than a day ahead.
     fn may_guess(&self, slot: Slot, now: i128) -> bool {
-        if self.settings.wrong_codes_per_day == 0 {
+        if self.settings[slot.1].wrong_codes_per_day == 0 {
             return true;
         }
         let whole_again_at = self.whole_again_at.get(&slot).copied().unwrap_or(0).max(now);
 
-        whole_again_at + self.one_wrong_code() <= now + DAY_IN_NANOSECONDS
+        whole_again_at + self.one_wrong_code(slot) <= now + DAY_IN_NANOSECONDS
     }
 
     fn count_wrong_code(&mut self, slot: Slot, now: i128) {
-        if self.settings.wrong_codes_per_day == 0 {
+        if self.settings[slot.1].wrong_codes_per_day == 0 {
             return;
         }
-        let one = self.one_wrong_code();
+        let one = self.one_wrong_code(slot);
         let whole_again_at = self.whole_again_at.entry(slot).or_insert(0);
         *whole_again_at = (*whole_again_at).max(now) + one;
     }
 
-    fn sent(&mut self, slot: Slot, now: i64, code: String, link: Option<String>, max_attempts: u32) {
-        let expires_at = now + i64::from(self.settings.ttl);
+    fn sent(&mut self, slot: Slot, now: i64, code: String, link: Option<String>) {
+        let expires_at = now + i64::from(self.settings[slot.1].ttl);
+        let max_attempts = self.settings[slot.1].max_attempts;
         let inbox = self.inboxes.entry(slot).or_default();
 
         if let Some(replaced) = inbox.newest.take() {
@@ -396,7 +429,7 @@ impl Model {
     }
 
     fn check_code(&mut self, slot: Slot, now: i64, typed: &str) -> Outcome {
-        let once = !self.settings.each_secret_once;
+        let once = !self.settings[slot.1].each_secret_once;
         let Some(newest) = self.inboxes.get_mut(&slot).and_then(|inbox| inbox.newest.as_mut()) else {
             return Outcome::Rejected(Rejection::NoChallenge);
         };
@@ -429,7 +462,7 @@ impl Model {
 
     /// Opens a link on the route for `purpose`. A link only works on its own purpose's route.
     fn open_link(&mut self, now: i64, link: &str, purpose: usize) -> Outcome {
-        let once = !self.settings.each_secret_once;
+        let once = !self.settings[purpose].each_secret_once;
 
         for (&slot, inbox) in &mut self.inboxes {
             let Some(newest) = inbox.newest.as_mut() else { continue };
@@ -549,36 +582,29 @@ fn verdict(verdict: Verdict) -> Outcome {
 /// Plays `steps` against the service and the model, starting from an empty table. Call it inside
 /// the application, with its clock frozen.
 #[allow(clippy::too_many_lines)]
-pub async fn play(app: &Application, codes: &EmailCodes, steps: &[Step]) -> Result<(), String> {
-    let settings = codes.config().clone();
+pub async fn play(
+    app: &Application,
+    codes: &EmailCodes,
+    in_force: &[EmailCodeConfig; 2],
+    steps: &[Step],
+) -> Result<(), String> {
     let mut model = Model {
-        settings: settings.clone(),
+        settings: in_force.clone(),
         inboxes: BTreeMap::new(),
         whole_again_at: BTreeMap::new(),
     };
     let failed = |error: laravel::Error| format!("the service failed: {error:?}");
     let start = seconds_now();
     *app.resolve::<Playing>().await.0.lock().unwrap() = Some(codes.clone());
-    let elsewhere = codes
-        .with_config({
-            let mut more_attempts = settings.clone();
-            more_attempts.max_attempts += 2;
-
-            more_attempts
-        })
-        .map_err(|error| format!("the second service's settings were refused: {error}"))?;
-
     for (index, step) in steps.iter().enumerate() {
         let now = seconds_now();
         let now_exactly = laravel::now().timestamp().as_nanosecond();
-        let typed_code_into = async |by: &EmailCodes, model: &mut Model, slot: Slot, typed: String| {
+        let typed_code = async |model: &mut Model, slot: Slot, typed: String| {
             let (email, purpose) = address(slot);
-            let actual = verdict(by.verify_code(&email, &purpose, &typed).await.map_err(failed)?);
+            let actual = verdict(codes.verify_code(&email, &purpose, &typed).await.map_err(failed)?);
 
             Ok::<_, String>((model.type_code(slot, now, now_exactly, &typed), actual))
         };
-        let typed_code =
-            async |model: &mut Model, slot: Slot, typed: String| typed_code_into(codes, model, slot, typed).await;
         let link_uri = |purpose: usize, token: &str| {
             LINK_ROUTE
                 .replace("{purpose}", PURPOSES[purpose])
@@ -596,14 +622,10 @@ pub async fn play(app: &Application, codes: &EmailCodes, steps: &[Step]) -> Resu
         };
 
         let (expected, actual) = match step {
-            Step::Issue(slot) | Step::IssueElsewhere(slot) => {
-                let by = if matches!(step, Step::Issue(_)) {
-                    codes
-                } else {
-                    &elsewhere
-                };
+            Step::Issue(slot) => {
+                let settings = &in_force[slot.1];
                 let (email, purpose) = address(*slot);
-                let issued = by.issue(&email, &purpose).await.map_err(failed)?;
+                let issued = codes.issue(&email, &purpose).await.map_err(failed)?;
                 // With the send limits out of reach, only an address out of wrong codes is sent nothing.
                 let expected = if model.may_guess(*slot, now_exactly) {
                     Outcome::Sent
@@ -623,7 +645,7 @@ pub async fn play(app: &Application, codes: &EmailCodes, steps: &[Step]) -> Resu
                         if expected == Outcome::Sent {
                             let link = challenge.link.as_ref().map(|link| link.expose().to_owned());
                             let code = challenge.code.expose().to_owned();
-                            model.sent(*slot, now, code, link, by.config().max_attempts);
+                            model.sent(*slot, now, code, link);
                         }
 
                         (expected, Outcome::Sent)
@@ -637,24 +659,20 @@ pub async fn play(app: &Application, codes: &EmailCodes, steps: &[Step]) -> Resu
                 typed_code(&mut model, *slot, typed).await?
             }
             Step::WrongCode(slot) => {
-                let typed = near_miss(model.newest_code(*slot).as_deref(), &settings);
+                let typed = near_miss(model.newest_code(*slot).as_deref(), &in_force[slot.1]);
                 typed_code(&mut model, *slot, typed).await?
-            }
-            Step::WrongCodeElsewhere(slot) => {
-                let typed = near_miss(model.newest_code(*slot).as_deref(), &settings);
-                typed_code_into(&elsewhere, &mut model, *slot, typed).await?
             }
             Step::CodeInTransaction { slot, right } => {
                 let newest = model.newest_code(*slot);
                 let typed = if *right {
                     newest.map_or("AAAAAA".to_owned(), |code| code.to_lowercase())
                 } else {
-                    near_miss(newest.as_deref(), &settings)
+                    near_miss(newest.as_deref(), &in_force[slot.1])
                 };
                 let (email, purpose) = address(*slot);
                 let checked = db::transaction(async |_| codes.verify_code(&email, &purpose, &typed).await).await;
 
-                if settings.join_transactions {
+                if in_force[0].join_transactions {
                     let actual = verdict(checked.map_err(failed)?);
                     (model.type_code(*slot, now, now_exactly, &typed), actual)
                 } else {
