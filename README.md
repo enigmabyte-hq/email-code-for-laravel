@@ -193,7 +193,7 @@ codes.issue(&email, &DELETING).await?;
 | `EMAIL_CODE_JOIN_TRANSACTIONS` | `false` | Let `verify_code` run inside a transaction you opened, instead of returning an error |
 | `EMAIL_CODE_PRUNE` | `true` | Schedule `email-code:purge` hourly |
 
-Or set them in code with `config.section_mut::<EmailCodeConfig>()` in `with_config`. Whichever way, the application refuses to start unless the number of possible codes is at least 1,000,000 times `EMAIL_CODE_MAX_ATTEMPTS`.
+Or set them in code with `config.section_mut::<EmailCodeConfig>()` in `with_config`. Whichever way, the application refuses to start unless the number of possible codes is at least 1,000,000 times `EMAIL_CODE_MAX_ATTEMPTS`, and at least 1,000,000 times the wrong codes the limits allow one address in a day. That is `EMAIL_CODE_WRONG_CODES_PER_DAY`, or 24 times `EMAIL_CODE_SENDS_PER_HOUR` times `EMAIL_CODE_MAX_ATTEMPTS` when that is lower or the daily limit is off.
 
 Values from the environment can only be checked when the application starts. If you fix the alphabet, code length and attempts in code, `CodeRules` runs the same check when the application is compiled, so a weak combination fails the build:
 

@@ -5,3 +5,5 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc b9b1c2a72c387576431b44870b8f856e82bcba38ab5728afc1194244ffb3767e # shrinks to rules = None, limits = None, links = None, each_secret_once = None
+cc 83fb0bd5ae8ec6517f680e78b60034c1439996620bda9bba7f1b7e8f94e044c7 # shrinks to alphabet = "KQZ0", code_length = 12, max_attempts = 1, sends_per_hour = 0, wrong_codes_per_day = 17
+cc 6f961b66ab3bae343e932c17441b964114605a4192b9da20b9c3cbc852a2ec27 # shrinks to ttl = 86398, send_cooldown = 0, sends_per_hour = 8, wrong_codes_per_day = 0

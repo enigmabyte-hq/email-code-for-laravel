@@ -294,6 +294,46 @@ async fn guessable_settings_stop_the_application_from_booting() {
     assert!(error.contains("the code can be guessed"), "{error}");
 }
 
+/// The limits count too: six characters are enough for the wrong codes the default limits allow
+/// an address in a day, and not for what a much higher send limit allows with the daily limit off.
+#[laravel::test]
+async fn limits_that_allow_too_many_wrong_codes_a_day_stop_the_application_from_booting() {
+    let boot = async |sends_per_hour: &str| {
+        configure()
+            .with_envs([
+                ("EMAIL_CODE_SENDS_PER_HOUR", sends_per_hour),
+                ("EMAIL_CODE_WRONG_CODES_PER_DAY", "0"),
+            ])
+            .create()
+            .boot()
+            .await
+    };
+
+    boot("5").await.expect("the default send limit boots");
+    let error = boot("100000").await.expect_err("booting should fail").to_string();
+
+    assert!(error.contains("about 12000000 wrong codes a day"), "{error}");
+    assert!(error.contains("EMAIL_CODE_LENGTH to at least 9"), "{error}");
+}
+
+#[laravel::test]
+async fn limits_that_allow_too_many_wrong_codes_a_day_for_one_purpose_stop_the_application_from_booting() {
+    let error = configure()
+        .with_config(|config, _| {
+            let mut limits = Limits::DEFAULT;
+            limits.wrong_codes_per_day = 1_000;
+            limits.sends_per_hour = 0;
+            config.section_mut::<EmailCodeConfig>().purpose(DELETING).limits = Some(limits);
+        })
+        .create()
+        .boot()
+        .await
+        .expect_err("booting should fail")
+        .to_string();
+
+    assert!(error.contains("about 1000 wrong codes a day"), "{error}");
+}
+
 const DELETING: Purpose = Purpose::from_static("delete-account");
 
 /// A purpose with settings of its own is sent and checked under them, and other purposes keep

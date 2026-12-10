@@ -270,6 +270,12 @@ fn limits((_, ttl, _, _, wrong_codes_per_day): Dials) -> Limits {
     .checked()
 }
 
+/// Characters in a code. With the daily wrong-code cap off, the send limit that no case reaches
+/// allows so many wrong codes a day that six characters would be refused.
+fn code_length((.., wrong_codes_per_day): Dials) -> usize {
+    if wrong_codes_per_day == 0 { 8 } else { 6 }
+}
+
 /// Settings to play under. The send limits are out of reach: they belong to the framework's rate
 /// limiter, and `tests/package.rs` checks that they are applied. The daily wrong-code cap is
 /// usually on and low, so the steps run into it, and the model restates how the rate limiter
@@ -281,7 +287,7 @@ pub fn settings() -> impl Strategy<Value = Settings> {
         let in_force = |dials: Dials| {
             let (max_attempts, _, links, each_secret_once, _) = dials;
             let mut config = EmailCodeConfig::default();
-            config.code_length = 6;
+            config.code_length = code_length(dials);
             email_code_for_laravel::DEFAULT_ALPHABET.clone_into(&mut config.alphabet);
             config.max_attempts = max_attempts;
             config.links = links;
@@ -299,7 +305,7 @@ pub fn settings() -> impl Strategy<Value = Settings> {
             let own = registered.purpose(FIXED_PURPOSES[1]);
             own.rules = Some(CodeRules {
                 alphabet: email_code_for_laravel::DEFAULT_ALPHABET,
-                code_length: 6,
+                code_length: code_length(dials),
                 max_attempts,
             });
             own.limits = Some(limits(dials));

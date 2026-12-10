@@ -10,8 +10,9 @@ use crate::identity::Purpose;
 /// `0`/`O`, `1`/`I`/`L`.
 pub const DEFAULT_ALPHABET: &str = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
 
-/// A guesser's odds of hitting a live code within its attempts are never allowed above one in this
-/// many. It is a floor, not a setting.
+/// A guesser's odds of hitting a code are never allowed above one in this many, within the attempts
+/// one challenge allows and within the wrong codes the limits allow one address in a day. It is a
+/// floor, not a setting.
 pub const MINIMUM_SAFETY_FACTOR: u128 = 1_000_000;
 
 /// The longest a challenge may stay redeemable, in seconds.
@@ -154,6 +155,23 @@ pub enum InsecureConfig {
         /// The shortest code length that would pass with this alphabet and these attempts.
         needed: usize,
     },
+    /// Too few possible codes for the wrong codes the limits allow one address in a day.
+    #[error(
+        "the code can be guessed: the limits allow one address about {guesses} wrong codes a day, and {length} \
+         characters from an alphabet of {alphabet} gives worse than 1 in {MINIMUM_SAFETY_FACTOR} odds over them; \
+         set EMAIL_CODE_LENGTH to at least {needed}, or lower EMAIL_CODE_WRONG_CODES_PER_DAY or \
+         EMAIL_CODE_SENDS_PER_HOUR"
+    )]
+    GuessableInADay {
+        /// Configured code length.
+        length: usize,
+        /// Configured alphabet size.
+        alphabet: usize,
+        /// About how many wrong codes the limits allow one address in a day.
+        guesses: u128,
+        /// The shortest code length that would pass with this alphabet and these limits.
+        needed: usize,
+    },
 }
 
 /// The settings that decide how hard a code is to guess, in a form that can be a constant, so a
@@ -245,7 +263,7 @@ impl CodeRules<'_> {
                 length: self.code_length,
                 alphabet: alphabet.len(),
                 attempts: self.max_attempts,
-                needed: self.shortest_safe(self.code_length),
+                needed: self.shortest_with(self.code_length, self.codes_for_a_challenge()),
             });
         }
 
@@ -270,22 +288,30 @@ impl CodeRules<'_> {
         }
     }
 
-    /// The shortest length from `length` up that is not guessable. Two characters and 64 places
-    /// are already more codes than any number of attempts needs, so this ends by 64.
-    const fn shortest_safe(&self, length: usize) -> usize {
-        if self.guessable(length) {
-            self.shortest_safe(length + 1)
+    /// The shortest length from `length` up with at least `required` codes. Two characters and
+    /// 128 places are more codes than a `u128` counts, so this ends by 128.
+    const fn shortest_with(&self, length: usize, required: u128) -> usize {
+        if self.fewer_codes_than(length, required) {
+            self.shortest_with(length + 1, required)
         } else {
             length
         }
     }
 
-    /// Whether codes of this length leave a guesser better odds than the floor. A keyspace too
-    /// large for a `u128` is larger than any requirement.
-    const fn guessable(&self, length: usize) -> bool {
-        let required = MINIMUM_SAFETY_FACTOR * self.max_attempts as u128;
+    /// The codes one challenge's attempts need for a guesser's odds to stay at the floor.
+    const fn codes_for_a_challenge(&self) -> u128 {
+        MINIMUM_SAFETY_FACTOR * self.max_attempts as u128
+    }
 
-        // The length is at most 64 here.
+    /// Whether codes of this length leave a guesser better odds than the floor.
+    const fn guessable(&self, length: usize) -> bool {
+        self.fewer_codes_than(length, self.codes_for_a_challenge())
+    }
+
+    /// Whether there are fewer than `required` codes of this length. A keyspace too large for a
+    /// `u128` is larger than any requirement.
+    const fn fewer_codes_than(&self, length: usize, required: u128) -> bool {
+        // The length is at most 128 here.
         #[allow(clippy::cast_possible_truncation)]
         match (self.alphabet.len() as u128).checked_pow(length as u32) {
             Some(keyspace) => keyspace < required,
@@ -466,15 +492,14 @@ impl EmailCodeConfig {
     }
 
     /// Refuses settings under which codes could be guessed or never redeemed, for the application
-    /// or for any purpose with settings of its own. The service provider runs this at boot, so an
+    /// or for any purpose with settings of its own. The number of possible codes must be at least
+    /// [`MINIMUM_SAFETY_FACTOR`] times the attempts one challenge allows, and the same times the
+    /// wrong codes the limits allow one address in a day. The service provider runs this at boot, so an
     /// application with such settings doesn't start.
     pub fn validate(&self) -> Result<(), InsecureConfig> {
-        self.rules().check()?;
-        self.limits().check()?;
+        self.check()?;
         for name in self.purposes.keys() {
-            let settings = self.for_purpose(&Purpose::from_static(name));
-            settings.rules().check()?;
-            settings.limits().check()?;
+            self.for_purpose(&Purpose::from_static(name)).check()?;
         }
 
         if self.transaction_attempts < 1 {
@@ -482,6 +507,41 @@ impl EmailCodeConfig {
         }
 
         Ok(())
+    }
+}
+
+impl EmailCodeConfig {
+    /// Checks the settings one purpose is sent and checked under: the rules, the limits, and the
+    /// two together.
+    fn check(&self) -> Result<(), InsecureConfig> {
+        let rules = self.rules();
+        rules.check()?;
+        self.limits().check()?;
+
+        let guesses = self.wrong_codes_a_day();
+        let required = MINIMUM_SAFETY_FACTOR * guesses;
+        if rules.fewer_codes_than(self.code_length, required) {
+            return Err(InsecureConfig::GuessableInADay {
+                length: self.code_length,
+                alphabet: self.alphabet.len(),
+                guesses,
+                needed: rules.shortest_with(self.code_length, required),
+            });
+        }
+
+        Ok(())
+    }
+
+    /// About how many wrong codes one address can get in a day: the daily allowance, or what the
+    /// hourly send limit lets through when that is lower or the allowance is off.
+    fn wrong_codes_a_day(&self) -> u128 {
+        let by_sends = 24 * u128::from(self.sends_per_hour) * u128::from(self.max_attempts);
+
+        match (self.wrong_codes_per_day, self.sends_per_hour) {
+            (0, _) => by_sends,
+            (daily, 0) => daily.into(),
+            (daily, _) => by_sends.min(daily.into()),
+        }
     }
 }
 
@@ -501,26 +561,54 @@ mod tests {
     }
 
     proptest! {
-        /// Settings pass exactly when a guesser with every allowed attempt has at most a one in a
-        /// million chance, and a refusal names the shortest length that would pass.
+        /// Settings pass exactly when a guesser has at most a one in a million chance, both with
+        /// every attempt one challenge allows and with every wrong code the limits allow one
+        /// address in a day. A refusal names the shortest length that would pass.
         #[test]
         fn settings_pass_exactly_when_codes_cannot_be_guessed(
             alphabet in alphabet(),
             code_length in 1_usize..=20,
             max_attempts in 1_u32..=50,
+            sends_per_hour in prop_oneof![Just(0_u32), 1_u32..=40, any::<u32>()],
+            wrong_codes_per_day in prop_oneof![Just(0_u32), 1_u32..=400, any::<u32>()],
         ) {
-            let config = EmailCodeConfig { alphabet: alphabet.clone(), code_length, max_attempts, ..EmailCodeConfig::default() };
-            let required = MINIMUM_SAFETY_FACTOR * u128::from(max_attempts);
-            let keyspace = |length: usize| (alphabet.len() as u128).pow(u32::try_from(length).unwrap());
+            prop_assume!(sends_per_hour > 0 || wrong_codes_per_day > 0);
+            let config = EmailCodeConfig {
+                alphabet: alphabet.clone(),
+                code_length,
+                max_attempts,
+                sends_per_hour,
+                wrong_codes_per_day,
+                ..EmailCodeConfig::default()
+            };
+            // What the hourly send limit lets through in a day, when it is on.
+            let by_sends = 24 * u128::from(sends_per_hour) * u128::from(max_attempts);
+            let a_day = match (wrong_codes_per_day, sends_per_hour) {
+                (0, _) => by_sends,
+                (daily, 0) => u128::from(daily),
+                (daily, _) => u128::from(daily).min(by_sends),
+            };
+            let for_a_challenge = MINIMUM_SAFETY_FACTOR * u128::from(max_attempts);
+            let for_a_day = MINIMUM_SAFETY_FACTOR * a_day;
+            let keyspace = |length: usize| (alphabet.len() as u128).checked_pow(u32::try_from(length).unwrap()).unwrap_or(u128::MAX);
 
             match config.validate() {
-                Ok(()) => prop_assert!(keyspace(code_length) >= required),
+                Ok(()) => prop_assert!(keyspace(code_length) >= for_a_challenge.max(for_a_day)),
                 Err(InsecureConfig::Guessable { needed, .. }) => {
-                    prop_assert!(keyspace(code_length) < required);
-                    prop_assert!(keyspace(needed) >= required);
-                    prop_assert!(keyspace(needed - 1) < required);
-                    let longer = EmailCodeConfig { code_length: needed, ..config };
-                    prop_assert!(longer.validate().is_ok());
+                    prop_assert!(keyspace(code_length) < for_a_challenge);
+                    prop_assert!(keyspace(needed) >= for_a_challenge);
+                    prop_assert!(keyspace(needed - 1) < for_a_challenge);
+                }
+                Err(InsecureConfig::GuessableInADay { length, alphabet: size, guesses, needed }) => {
+                    prop_assert_eq!((length, size, guesses), (code_length, alphabet.len(), a_day));
+                    prop_assert!(keyspace(code_length) >= for_a_challenge);
+                    prop_assert!(keyspace(code_length) < for_a_day);
+                    prop_assert!(keyspace(needed) >= for_a_day);
+                    prop_assert!(keyspace(needed - 1) < for_a_day);
+                    if needed <= 64 {
+                        let longer = EmailCodeConfig { code_length: needed, ..config };
+                        prop_assert_eq!(longer.validate(), Ok(()));
+                    }
                 }
                 Err(other) => prop_assert!(false, "unexpected refusal: {other}"),
             }
@@ -545,7 +633,7 @@ mod tests {
     proptest! {
         /// Limits pass exactly when the time to live is 1 second to a day and at least one of
         /// the hourly send limit and the daily wrong-code limit is on. Settings that take them
-        /// pass or fail the same way, and give them back unchanged.
+        /// fail the same way, and give them back unchanged.
         #[test]
         fn limits_pass_exactly_when_they_bound_time_and_guesses(
             ttl in prop_oneof![0_u32..=3, 86_398_u32..=86_402, any::<u32>()],
@@ -564,7 +652,11 @@ mod tests {
             let config = EmailCodeConfig::default().with_limits(limits);
 
             prop_assert_eq!(limits.check(), expected.clone());
-            prop_assert_eq!(config.validate(), expected.clone());
+            // Limits that pass alone may still allow more wrong codes a day than six characters bear.
+            match config.validate() {
+                Err(InsecureConfig::GuessableInADay { .. }) => prop_assert_eq!(expected.clone(), Ok(())),
+                settings => prop_assert_eq!(settings, expected.clone()),
+            }
             prop_assert_eq!(config.limits(), limits);
             prop_assert_eq!(std::panic::catch_unwind(|| limits.checked()).is_ok(), expected.is_ok());
         }
@@ -599,8 +691,12 @@ mod tests {
             prop_assert_eq!(config.for_purpose(&Purpose::sign_in()), base.clone());
             prop_assert_eq!(base.for_purpose(&DELETING), base.clone());
 
-            let expected = rules.map_or(Ok(()), |rules| rules.check()).and(limits.map_or(Ok(()), |limits| limits.check()));
-            prop_assert_eq!(config.validate(), expected);
+            // Settings with this purpose's own in place of the application's pass or fail alike.
+            let alone = base.clone().with_rules(deleting.rules()).with_limits(deleting.limits());
+            prop_assert_eq!(config.validate(), alone.validate());
+            if rules.is_some_and(|rules| rules.check().is_err()) || limits.is_some_and(|limits| limits.check().is_err()) {
+                prop_assert!(config.validate().is_err());
+            }
         }
     }
 
@@ -643,10 +739,64 @@ mod tests {
     }
 
     #[test]
+    fn the_wrong_codes_allowed_in_a_day_need_enough_codes() {
+        let digits = |code_length, sends_per_hour, wrong_codes_per_day| EmailCodeConfig {
+            alphabet: "0123456789".to_owned(),
+            code_length,
+            max_attempts: 2,
+            sends_per_hour,
+            wrong_codes_per_day,
+            ..EmailCodeConfig::default()
+        };
+        let refused = |guesses, needed| {
+            Err(InsecureConfig::GuessableInADay {
+                length: 8,
+                alphabet: 10,
+                guesses,
+                needed,
+            })
+        };
+
+        // A hundred million codes are enough for 100 wrong codes a day, and not for 101.
+        assert_eq!(digits(8, 0, 100).validate(), Ok(()));
+        assert_eq!(digits(8, 0, 101).validate(), refused(101, 9));
+        assert_eq!(digits(9, 0, 101).validate(), Ok(()));
+        // With the daily limit off, the hourly send limit decides: 2 sends of 2 attempts, 24 times.
+        assert_eq!(digits(8, 2, 0).validate(), Ok(()));
+        assert_eq!(digits(8, 3, 0).validate(), refused(144, 9));
+        // With both on, the lower of the two counts.
+        assert_eq!(digits(8, 2, 5_000).validate(), Ok(()));
+        assert_eq!(digits(8, 3, 100).validate(), Ok(()));
+        assert_eq!(digits(8, 3, 5_000).validate(), refused(144, 9));
+    }
+
+    #[test]
+    fn the_defaults_pass_with_the_daily_limit_off_and_a_high_send_limit_does_not() {
+        let sends = |sends_per_hour| EmailCodeConfig {
+            sends_per_hour,
+            wrong_codes_per_day: 0,
+            ..EmailCodeConfig::default()
+        };
+
+        // 5 sends an hour of 5 attempts each: 600 wrong codes a day against 31^6 codes.
+        assert_eq!(sends(5).validate(), Ok(()));
+        assert_eq!(
+            sends(100_000).validate(),
+            Err(InsecureConfig::GuessableInADay {
+                length: 6,
+                alphabet: 31,
+                guesses: 12_000_000,
+                needed: 9
+            })
+        );
+    }
+
+    #[test]
     fn a_keyspace_exactly_at_the_floor_passes() {
         let digits = |max_attempts| EmailCodeConfig {
             alphabet: "0123456789".to_owned(),
             max_attempts,
+            wrong_codes_per_day: 1,
             ..EmailCodeConfig::default()
         };
 
