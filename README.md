@@ -257,7 +257,20 @@ const LIMITS: Limits = Limits {
 // settings.clone().with_rules(RULES).with_limits(LIMITS)
 ```
 
-`EmailCodes::config()` returns the settings in force, and `EmailCodes::with_config(..)` gives the same service under other settings for one purpose.
+A purpose can have settings of its own. Set them once, and sending and checking both use them for that purpose:
+
+```rust
+const DELETING: Purpose = Purpose::from_static("delete-account");
+
+Application::configure()
+    .with_config(|config| {
+        let deleting = config.section_mut::<EmailCodeConfig>().purpose(DELETING);
+        deleting.rules = Some(RULES);
+        deleting.limits = Some(LIMITS);
+    })
+```
+
+`rules`, `limits`, `links` and `each_secret_once` can be set this way, and whatever is left unset is the application's. The check at startup covers every purpose. `EmailCodes::config()` returns the application's settings, and `.for_purpose(&DELETING)` on them gives the ones in force for a purpose.
 
 `EmailCodes` runs its queries on whichever connection is the default where you call it, so it follows `db::using_connection(..)`. Call `verify_code` outside a database transaction of your own: inside one it returns an error and checks nothing. If your application wraps every request in a transaction that still commits after a rejected code, set `EMAIL_CODE_JOIN_TRANSACTIONS=true` and the check joins it. A wrong code is then counted only when that transaction commits.
 

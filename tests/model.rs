@@ -5,7 +5,9 @@
 
 mod common;
 
-use email_code_for_laravel::{Challenge, Email, EmailCodes, Issue, Purpose, Rejection, Verdict, VerifiedEmail};
+use email_code_for_laravel::{
+    Challenge, Email, EmailCodeConfig, EmailCodes, Issue, Purpose, Rejection, Verdict, VerifiedEmail,
+};
 use laravel::db::{self, values};
 use laravel::foundation::ApplicationBuilder;
 use proptest::prelude::*;
@@ -42,26 +44,27 @@ async fn sent(codes: &EmailCodes, email: &Email, purpose: &Purpose) -> Challenge
 /// reference model in agreement at every step.
 #[laravel::test]
 async fn the_service_agrees_with_the_model() {
-    let app = common::create();
     let mut runner = runner();
     let inputs = (common::settings(), common::steps());
 
-    app.scope(async || {
-        app.freeze_time();
-        let service = app.resolve::<EmailCodes>().await;
+    for case in 0..cases() {
+        let (settings, steps) = inputs.new_tree(&mut runner).unwrap().current();
+        // Settings belong to the application, so each case gets an application of its own.
+        let registered = settings.registered.clone();
+        let app = common::configure()
+            .with_config(move |config, _| *config.section_mut::<EmailCodeConfig>() = registered.clone())
+            .create();
 
-        for case in 0..cases() {
-            let (settings, steps) = inputs.new_tree(&mut runner).unwrap().current();
-            let codes = service.with_config(settings.clone()).unwrap();
-            db::table("email_code_challenges").delete().await.unwrap();
-            laravel::cache::flush().await.unwrap();
+        app.scope(async || {
+            app.freeze_time();
+            let codes = app.resolve::<EmailCodes>().await;
 
-            if let Err(disagreement) = common::play(&app, &codes, &steps).await {
+            if let Err(disagreement) = common::play(&app, &codes, &settings.in_force, &steps).await {
                 panic!("case {case}: {disagreement}\nsettings: {settings:#?}\nsteps: {steps:#?}");
             }
-        }
-    })
-    .await;
+        })
+        .await;
+    }
 }
 
 /// Addresses a database may compare as equal: the same letters with and without accents, in

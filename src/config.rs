@@ -1,6 +1,10 @@
 //! The package's settings, and the check that refuses settings a guesser could beat.
 
+use std::collections::BTreeMap;
+
 use laravel::config::Section;
+
+use crate::identity::Purpose;
 
 /// The characters codes are drawn from by default: capitals and digits without the look-alikes
 /// `0`/`O`, `1`/`I`/`L`.
@@ -13,7 +17,8 @@ pub const MINIMUM_SAFETY_FACTOR: u128 = 1_000_000;
 /// The longest a challenge may stay redeemable, in seconds.
 pub const MAXIMUM_TTL: u32 = 86_400;
 
-/// The package's settings, read from the environment. Override any of them in `with_config`.
+/// The package's settings, read from the environment. Override any of them in `with_config`, and
+/// give one purpose its own with [`purpose`](Self::purpose).
 // Each switch is its own environment variable.
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Clone, Debug, PartialEq, Eq, Section)]
@@ -66,6 +71,48 @@ pub struct EmailCodeConfig {
     /// whichever connection is the default where a method is called.
     #[env("EMAIL_CODE_CONNECTION")]
     pub connection: Option<String>,
+    /// What each purpose sets differently, by the purpose's name.
+    pub(crate) purposes: BTreeMap<&'static str, PurposeSettings>,
+}
+
+/// What one purpose sets differently from the application's settings. Whatever is `None` is the
+/// application's.
+///
+/// Set them once, where the application is configured, and both sending and checking use them
+/// for that purpose:
+///
+/// ```
+/// use email_code_for_laravel::{CodeRules, DEFAULT_ALPHABET, EmailCodeConfig, Limits, Purpose};
+///
+/// const DELETING: Purpose = Purpose::from_static("delete-account");
+/// const LONGER: CodeRules<'static> = CodeRules {
+///     alphabet: DEFAULT_ALPHABET,
+///     code_length: 8,
+///     max_attempts: 3,
+/// }
+/// .checked();
+/// const SHORTER: Limits = Limits { ttl: 300, ..Limits::DEFAULT }.checked();
+///
+/// let mut settings = EmailCodeConfig::default();
+/// let deleting = settings.purpose(DELETING);
+/// deleting.rules = Some(LONGER);
+/// deleting.limits = Some(SHORTER);
+///
+/// assert_eq!(settings.for_purpose(&DELETING).code_length, 8);
+/// assert_eq!(settings.for_purpose(&DELETING).ttl, 300);
+/// assert_eq!(settings.for_purpose(&Purpose::sign_in()).code_length, 6);
+/// ```
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PurposeSettings {
+    /// The alphabet, code length and attempts.
+    pub rules: Option<CodeRules<'static>>,
+    /// The time to live, send limits and wrong-code limit.
+    pub limits: Option<Limits>,
+    /// Whether each challenge also carries a magic-link token.
+    pub links: Option<bool>,
+    /// Whether the code and the link each work once.
+    pub each_secret_once: Option<bool>,
 }
 
 /// Why the settings were refused.
@@ -366,6 +413,44 @@ impl EmailCodeConfig {
         }
     }
 
+    /// What `purpose` sets differently, to read or to change. In `with_config`:
+    ///
+    /// ```
+    /// use email_code_for_laravel::{EmailCodeConfig, Limits, Purpose};
+    ///
+    /// const DELETING: Purpose = Purpose::from_static("delete-account");
+    ///
+    /// fn configure(settings: &mut EmailCodeConfig) {
+    ///     settings.purpose(DELETING).limits = Some(Limits { ttl: 300, ..Limits::DEFAULT });
+    /// }
+    /// ```
+    pub fn purpose(&mut self, purpose: Purpose) -> &mut PurposeSettings {
+        self.purposes.entry(purpose.as_str()).or_default()
+    }
+
+    /// The settings in force for `purpose`: these, with what the purpose sets differently.
+    #[must_use]
+    pub fn for_purpose(&self, purpose: &Purpose) -> Self {
+        let mut settings = self.clone();
+        let own = settings.purposes.remove(purpose.as_str());
+        // The result is one purpose's settings, so it carries no purposes of its own.
+        settings.purposes.clear();
+        let Some(own) = own else {
+            return settings;
+        };
+
+        if let Some(rules) = own.rules {
+            settings = settings.with_rules(rules);
+        }
+        if let Some(limits) = own.limits {
+            settings = settings.with_limits(limits);
+        }
+        settings.links = own.links.unwrap_or(settings.links);
+        settings.each_secret_once = own.each_secret_once.unwrap_or(settings.each_secret_once);
+
+        settings
+    }
+
     /// These settings with the alphabet, code length and attempts taken from `rules`.
     #[must_use]
     pub fn with_rules(self, rules: CodeRules<'_>) -> Self {
@@ -387,11 +472,17 @@ impl EmailCodeConfig {
         }
     }
 
-    /// Refuses settings under which codes could be guessed or never redeemed. The service
-    /// provider runs this at boot, so an application with such settings doesn't start.
+    /// Refuses settings under which codes could be guessed or never redeemed, for the application
+    /// or for any purpose with settings of its own. The service provider runs this at boot, so an
+    /// application with such settings doesn't start.
     pub fn validate(&self) -> Result<(), InsecureConfig> {
         self.rules().check()?;
         self.limits().check()?;
+        for name in self.purposes.keys() {
+            let settings = self.for_purpose(&Purpose::from_static(name));
+            settings.rules().check()?;
+            settings.limits().check()?;
+        }
 
         if self.transaction_attempts < 1 {
             return Err(InsecureConfig::TransactionAttempts);
@@ -486,6 +577,40 @@ mod tests {
             prop_assert_eq!(config.validate(), expected.clone());
             prop_assert_eq!(config.limits(), limits);
             prop_assert_eq!(std::panic::catch_unwind(|| limits.checked()).is_ok(), expected.is_ok());
+        }
+    }
+
+    proptest! {
+        /// A purpose gets the application's settings with exactly what it sets differently, other
+        /// purposes get the application's, and settings are refused when any purpose's would be.
+        #[test]
+        fn a_purpose_overrides_only_what_it_sets(
+            rules in prop::option::of((6_usize..=10, 1_u32..=40)),
+            limits in prop::option::of((prop_oneof![0_u32..=2, 60_u32..=600], 0_u32..=3, 0_u32..=3)),
+            links in prop::option::of(any::<bool>()),
+            each_secret_once in prop::option::of(any::<bool>()),
+        ) {
+            const DELETING: Purpose = Purpose::from_static("delete-account");
+            let rules = rules.map(|(code_length, max_attempts)| CodeRules { alphabet: "0123456789", code_length, max_attempts });
+            let limits = limits.map(|(ttl, sends_per_hour, wrong_codes_per_day)| Limits { ttl, send_cooldown: 7, sends_per_hour, wrong_codes_per_day });
+            let base = EmailCodeConfig::default();
+            let mut config = base.clone();
+            let own = config.purpose(DELETING);
+            own.rules = rules;
+            own.limits = limits;
+            own.links = links;
+            own.each_secret_once = each_secret_once;
+
+            let deleting = config.for_purpose(&DELETING);
+            prop_assert_eq!(deleting.rules(), rules.unwrap_or(base.rules()));
+            prop_assert_eq!(deleting.limits(), limits.unwrap_or(base.limits()));
+            prop_assert_eq!(deleting.links, links.unwrap_or(base.links));
+            prop_assert_eq!(deleting.each_secret_once, each_secret_once.unwrap_or(base.each_secret_once));
+            prop_assert_eq!(config.for_purpose(&Purpose::sign_in()), base.clone());
+            prop_assert_eq!(base.for_purpose(&DELETING), base.clone());
+
+            let expected = rules.map_or(Ok(()), |rules| rules.check()).and(limits.map_or(Ok(()), |limits| limits.check()));
+            prop_assert_eq!(config.validate(), expected);
         }
     }
 

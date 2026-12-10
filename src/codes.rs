@@ -7,7 +7,7 @@ use laravel::prelude::*;
 use laravel::rate_limit::{self, Limit, TooManyAttempts};
 use laravel::time::Timestamp;
 
-use crate::config::{EmailCodeConfig, InsecureConfig};
+use crate::config::EmailCodeConfig;
 use crate::identity::{Email, Purpose, VerifiedEmail};
 use crate::link::SubmittedLink;
 use crate::secret::{Code, Hasher, LinkToken};
@@ -209,19 +209,8 @@ impl EmailCodes {
         })
     }
 
-    /// The same service under other settings, for a purpose that needs its own: a longer code
-    /// or a shorter life for something sensitive, say. The settings pass the same check the
-    /// application's do at boot.
-    pub fn with_config(&self, config: EmailCodeConfig) -> Result<Self, InsecureConfig> {
-        config.validate()?;
-
-        Ok(Self {
-            config,
-            hasher: self.hasher.clone(),
-        })
-    }
-
-    /// The settings in force.
+    /// The application's settings. [`for_purpose`](EmailCodeConfig::for_purpose) on them gives
+    /// the ones in force for a purpose.
     #[must_use]
     pub fn config(&self) -> &EmailCodeConfig {
         &self.config
@@ -234,18 +223,19 @@ impl EmailCodes {
     }
 
     async fn issue_there(&self, email: &Email, purpose: &Purpose) -> laravel::Result<Issue> {
-        if let Err(throttled) = self.take_a_send(email, purpose).await? {
+        let config = &self.config.for_purpose(purpose);
+        if let Err(throttled) = self.take_a_send(config, email, purpose).await? {
             return Ok(Issue::Throttled(throttled));
         }
 
-        let code = Code::generate(&self.config);
-        let link = self.config.links.then(LinkToken::generate);
+        let code = Code::generate(config);
+        let link = config.links.then(LinkToken::generate);
         let code_hash = self.hasher.code(email, purpose, &code);
         let link_hash = link.as_ref().map(|link| self.hasher.link(link));
         let recipient = self.hasher.recipient(email, purpose);
-        let expires_at = laravel::now().timestamp().as_second() + i64::from(self.config.ttl);
+        let expires_at = laravel::now().timestamp().as_second() + i64::from(config.ttl);
 
-        db::transaction_with_attempts(self.config.transaction_attempts, async |_| {
+        db::transaction_with_attempts(config.transaction_attempts, async |_| {
             db::table(TABLE)
                 .filter(col("recipient").eq(recipient.as_str()))
                 .update(values! { code_hash: None::<String>, link_hash: None::<String> })
@@ -259,7 +249,7 @@ impl EmailCodes {
                     code_hash: code_hash.as_str(),
                     link_hash: link_hash.as_deref(),
                     attempts: 0_i64,
-                    max_attempts: i64::from(self.config.max_attempts),
+                    max_attempts: i64::from(config.max_attempts),
                     expires_at: expires_at,
                 })
                 .await?;
@@ -293,16 +283,17 @@ impl EmailCodes {
     }
 
     async fn verify_code_there(&self, email: &Email, purpose: &Purpose, input: &str) -> laravel::Result<Verdict> {
+        let config = &self.config.for_purpose(purpose);
         let now = laravel::now().timestamp().as_second();
-        let typed = Code::from_input(input, &self.config);
+        let typed = Code::from_input(input, config);
         // Rows are found by a keyed hash of the address and purpose, never by the address itself,
         // so a database that compares text loosely can't mix up two addresses.
         let recipient = self.hasher.recipient(email, purpose);
 
-        let wrong_codes = self.wrong_codes(&recipient);
+        let wrong_codes = Self::wrong_codes(config, &recipient);
 
-        let rejection = db::transaction_with_attempts(self.config.transaction_attempts, async |tx| {
-            if tx.level() > 1 && !self.config.join_transactions {
+        let rejection = db::transaction_with_attempts(config.transaction_attempts, async |tx| {
+            if tx.level() > 1 && !config.join_transactions {
                 return Err(inside_a_transaction());
             }
             if let Some((key, limit)) = &wrong_codes
@@ -323,7 +314,7 @@ impl EmailCodes {
                 return Ok(Some(Rejection::NoChallenge));
             };
             // The limit of the settings that issued the challenge, not of the service checking it.
-            let max_attempts = row.max_attempts.unwrap_or(i64::from(self.config.max_attempts));
+            let max_attempts = row.max_attempts.unwrap_or(i64::from(config.max_attempts));
             if row.attempts >= max_attempts {
                 return Ok(Some(Rejection::LockedOut));
             }
@@ -352,7 +343,7 @@ impl EmailCodes {
                 return Ok(Some(Rejection::Wrong));
             }
 
-            if self.config.each_secret_once {
+            if config.each_secret_once {
                 challenge
                     .update(values! { attempts: attempts, code_hash: None::<String> })
                     .await?;
@@ -403,8 +394,9 @@ impl EmailCodes {
         };
         let link_hash = self.hasher.link(&token);
         let now = laravel::now().timestamp().as_second();
+        let config = &self.config.for_purpose(purpose);
 
-        let redeemed = db::transaction_with_attempts(self.config.transaction_attempts, async |_| {
+        let redeemed = db::transaction_with_attempts(config.transaction_attempts, async |_| {
             claim(col("link_hash").eq(link_hash.as_str())).await?;
             let open: Option<Row> = db::table(TABLE)
                 .filter(open_link(&link_hash, purpose, now))
@@ -415,7 +407,7 @@ impl EmailCodes {
             let Some(row) = open else { return Ok(None) };
             let challenge = db::table(TABLE).filter(col("id").eq(row.id));
 
-            if self.config.each_secret_once {
+            if config.each_secret_once {
                 challenge.update(values! { link_hash: None::<String> }).await?;
             } else {
                 challenge
@@ -497,33 +489,38 @@ impl EmailCodes {
     }
 
     /// The rate limiter key and limit for an address's wrong codes, when that cap is on.
-    fn wrong_codes(&self, recipient: &str) -> Option<(String, Limit)> {
-        (self.config.wrong_codes_per_day > 0).then(|| {
+    fn wrong_codes(config: &EmailCodeConfig, recipient: &str) -> Option<(String, Limit)> {
+        (config.wrong_codes_per_day > 0).then(|| {
             (
                 format!("email-code:wrong:{recipient}"),
-                Limit::per_day(self.config.wrong_codes_per_day),
+                Limit::per_day(config.wrong_codes_per_day),
             )
         })
     }
 
     /// Counts one email against the address's limits, through the framework's rate limiter. An
     /// address that has used up its wrong codes for now is sent nothing, since no code would work.
-    async fn take_a_send(&self, email: &Email, purpose: &Purpose) -> laravel::Result<Result<(), TooManyAttempts>> {
+    async fn take_a_send(
+        &self,
+        config: &EmailCodeConfig,
+        email: &Email,
+        purpose: &Purpose,
+    ) -> laravel::Result<Result<(), TooManyAttempts>> {
         let recipient = self.hasher.recipient(email, purpose);
-        if let Some((key, limit)) = self.wrong_codes(&recipient)
+        if let Some((key, limit)) = Self::wrong_codes(config, &recipient)
             && let Err(throttled) = rate_limit::check(&key, limit).await?
         {
             return Ok(Err(throttled));
         }
 
-        let hourly = (self.config.sends_per_hour > 0).then(|| {
+        let hourly = (config.sends_per_hour > 0).then(|| {
             (
                 format!("email-code:hourly:{recipient}"),
-                Limit::per_hour(self.config.sends_per_hour),
+                Limit::per_hour(config.sends_per_hour),
             )
         });
-        let cooldown = (self.config.send_cooldown > 0).then(|| {
-            let wait = i64::from(self.config.send_cooldown).seconds();
+        let cooldown = (config.send_cooldown > 0).then(|| {
+            let wait = i64::from(config.send_cooldown).seconds();
             (format!("email-code:cooldown:{recipient}"), Limit::per(1, wait))
         });
 
