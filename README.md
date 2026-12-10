@@ -112,8 +112,7 @@ pub async fn verify(codes: Inject<EmailCodes>, form: Valid<EnterCode>) -> larave
             // `email.as_str()` and pass what you found through
             // `email.matching(found, |user| &user.email)`, which keeps the row only when its
             // address is the same bytes, since a database may return a row it only treats as
-            // equal. Then log them in, or create
-            // the account when there is none.
+            // equal. Then log them in, or create the account when there is none.
             Ok(Redirect::to("/dashboard"))
         }
         Verdict::Rejected(reason) => {
@@ -178,6 +177,8 @@ const DELETING: Purpose = Purpose::from_static("delete-account"); // a misnamed 
 codes.issue(&email, &DELETING).await?;
 ```
 
+`codes.forget(&email, &DELETING)` deletes the challenges of one address and purpose, such as when the person cancels, and returns how many it deleted.
+
 ## Configuration
 
 | Variable | Default | Meaning |
@@ -211,7 +212,7 @@ const RULES: CodeRules<'static> = CodeRules {
 .checked(); // six digits here would be a compile error
 
 Application::configure()
-    .with_config(|config| {
+    .with_config(|config, _env| {
         let settings = config.section_mut::<EmailCodeConfig>();
         *settings = settings.clone().with_rules(RULES);
     })
@@ -238,7 +239,7 @@ A purpose can have settings of its own. Set them once, and sending and checking 
 const DELETING: Purpose = Purpose::from_static("delete-account");
 
 Application::configure()
-    .with_config(|config| {
+    .with_config(|config, _env| {
         let deleting = config.section_mut::<EmailCodeConfig>().purpose(DELETING);
         deleting.rules = Some(RULES);
         deleting.limits = Some(LIMITS);
@@ -247,7 +248,7 @@ Application::configure()
 
 `rules`, `limits`, `links` and `each_secret_once` can be set this way, and whatever is left unset is the application's. The check at startup covers every purpose. `EmailCodes::config()` returns the application's settings, and `.for_purpose(&DELETING)` on them gives the ones in force for a purpose.
 
-`EmailCodes` runs its queries on whichever connection is the default where you call it, so it follows `db::using_connection(..)`. With `EMAIL_CODE_JOIN_TRANSACTIONS=true`, `verify_code` joins a transaction you opened, and a wrong code is counted only when that transaction commits.
+Unless `EMAIL_CODE_CONNECTION` names a connection, `EmailCodes` runs its queries on whichever connection is the default where you call it, so it follows `db::using_connection(..)`. With `EMAIL_CODE_JOIN_TRANSACTIONS=true`, `verify_code` joins a transaction you opened, and a wrong code is counted only when that transaction commits.
 
 ## Security
 
