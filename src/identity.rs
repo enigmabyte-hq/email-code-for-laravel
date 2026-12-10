@@ -3,25 +3,20 @@
 use std::fmt;
 use std::str::FromStr;
 
-use serde::de::{self, Deserialize, Deserializer, Visitor};
-use serde::{Serialize, Serializer};
-
 /// An email address in the one form the crate compares and stores: ASCII, lowercase, with an
 /// international domain written in its `xn--` form, as the mailer writes it. `bob@münchen.de` is
 /// stored as `bob@xn--mnchen-3ya.de`.
 ///
-/// Text becomes an address through [`Email::parse`], and `str::parse`, `TryFrom` and
-/// `Deserialize` all go through it, so an `Email` read from a form, a session or a job was parsed
-/// again on the way in:
+/// Text becomes an address through [`Email::parse`], and `str::parse` and `TryFrom` go through
+/// it too:
 ///
 /// ```
 /// use email_code_for_laravel::Email;
 ///
 /// let typed: Email = " Bob@Example.com ".parse()?;
-/// let stored: Email = serde_json::from_str(&serde_json::to_string(&typed).unwrap()).unwrap();
 ///
-/// assert_eq!(stored.as_str(), "bob@example.com");
-/// assert!(serde_json::from_str::<Email>("\"not an address\"").is_err());
+/// assert_eq!(typed.as_str(), "bob@example.com");
+/// assert!(Email::try_from("not an address").is_err());
 /// # Ok::<(), email_code_for_laravel::InvalidEmail>(())
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -139,32 +134,6 @@ impl TryFrom<String> for Email {
 impl AsRef<str> for Email {
     fn as_ref(&self) -> &str {
         &self.0
-    }
-}
-
-impl Serialize for Email {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&self.0)
-    }
-}
-
-impl<'de> Deserialize<'de> for Email {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct Parsed;
-
-        impl Visitor<'_> for Parsed {
-            type Value = Email;
-
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("an email address")
-            }
-
-            fn visit_str<E: de::Error>(self, input: &str) -> Result<Email, E> {
-                Email::parse(input).map_err(E::custom)
-            }
-        }
-
-        deserializer.deserialize_str(Parsed)
     }
 }
 
@@ -524,22 +493,16 @@ mod tests {
             prop_assert_eq!(verified.matching(found, |(_, stored)| stored), expected);
         }
 
-        /// Every way of turning text into an address agrees with `parse`, and an address written
-        /// out and read back is the same address.
+        /// Every way of turning text into an address agrees with `parse`.
         #[test]
         fn every_conversion_goes_through_parse(input in "\\PC{0,20}@?\\PC{0,20}|[a-zA-Z0-9.]{1,10}@[a-zA-Z0-9]{1,10}\\.[a-z]{2,4}") {
             let parsed = Email::parse(&input);
-            let json = serde_json::to_string(&input).unwrap();
 
             prop_assert_eq!(input.parse::<Email>(), parsed.clone());
             prop_assert_eq!(Email::try_from(input.as_str()), parsed.clone());
             prop_assert_eq!(Email::try_from(input.clone()), parsed.clone());
-            prop_assert_eq!(serde_json::from_str::<Email>(&json).ok(), parsed.clone().ok());
 
             if let Ok(email) = parsed {
-                let written = serde_json::to_string(&email).unwrap();
-                prop_assert_eq!(&written, &serde_json::to_string(email.as_str()).unwrap());
-                prop_assert_eq!(serde_json::from_str::<Email>(&written).unwrap(), email.clone());
                 prop_assert_eq!(AsRef::<str>::as_ref(&email), email.as_str());
             }
         }
