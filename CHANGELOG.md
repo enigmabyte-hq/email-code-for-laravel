@@ -17,12 +17,8 @@ What changed in each release, and what an application has to change to move to i
 ### Added
 
 - `Purpose::from_static`, a `const fn`, and `Limits`, a const check of the time to live and the per-address limits.
-- `Email::is_exactly` and `Email::matching`, also on `VerifiedEmail`, to compare the address stored on a row an account lookup returned.
-- `Verdict::accepted`, which returns the `VerifiedEmail` of an accepted verdict.
-- `FromStr`, `TryFrom<&str>`, `TryFrom<String>` and `AsRef<str>` for `Email`. Each way in goes through `Email::parse`.
+- `Email::is_exactly`, also on `VerifiedEmail`, to compare the address stored on a row an account lookup returned.
 - `EmailCodeConfig::purpose` and `PurposeSettings`, the rules, limits and link settings one purpose sets differently, and `EmailCodeConfig::for_purpose`, the settings in force for a purpose. The boot check covers every purpose.
-- `EmailCodes::forget`, which deletes the challenges of one address and purpose.
-- `EMAIL_CODE_CONNECTION`, the database connection that holds `email_code_challenges`.
 - `#[must_use]` on `Issue` and `Verdict`.
 
 ### Upgrading from 0.2
