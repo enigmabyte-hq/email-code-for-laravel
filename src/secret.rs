@@ -223,9 +223,10 @@ impl Hasher {
             .into()
     }
 
-    /// The hash of a link token.
-    pub(crate) fn link(&self, token: &LinkToken) -> String {
-        self.digest("link", &[token.expose()])
+    /// The hash of a link token for one purpose. The same token hashes differently for another
+    /// purpose, so a link is only found where it was sent for.
+    pub(crate) fn link(&self, purpose: &Purpose, token: &LinkToken) -> String {
+        self.digest("link", &[purpose.as_str(), token.expose()])
     }
 
     /// A name for an address and purpose that doesn't show either, for rate limiter keys.
@@ -350,6 +351,23 @@ mod tests {
             prop_assert_eq!(hasher().recipient(&a, &purpose_a) == hasher().recipient(&b, &purpose_b), same);
         }
 
+        /// A link token hashes differently for every purpose, so the hash a link is looked up by
+        /// is only ever the one of the purpose it was sent for.
+        #[test]
+        fn link_hashes_are_bound_to_the_purpose(
+            purpose_a in "[a-z]{1,4}[_-]?[a-z]{0,4}",
+            purpose_b in "[a-z]{1,4}[_-]?[a-z]{0,4}",
+        ) {
+            let fixed = |name: String| Purpose::from_static(Box::leak(name.into_boxed_str()));
+            let (purpose_a, purpose_b) = (fixed(purpose_a), fixed(purpose_b));
+            let (token, other) = (LinkToken::generate(), LinkToken::generate());
+            let stored = hasher().link(&purpose_a, &token);
+
+            prop_assert_eq!(stored.len(), 64);
+            prop_assert_eq!(hasher().link(&purpose_b, &token) == stored, purpose_a == purpose_b);
+            prop_assert_ne!(hasher().link(&purpose_a, &other), stored);
+        }
+
         #[test]
         fn only_well_formed_link_tokens_are_read(input in "[0-9a-zA-Z]{40,46}|\\PC{0,50}") {
             let shaped = input.len() == 43 && input.bytes().all(|c| c.is_ascii_alphanumeric());
@@ -400,9 +418,11 @@ mod tests {
         let token = LinkToken::generate();
         let other = Hasher::new(random_key().as_bytes());
 
-        assert_ne!(hasher().link(&token), other.link(&token));
-        assert_eq!(hasher().link(&token), hasher().link(&token));
-        assert!(!hasher().link(&token).contains(token.expose()));
+        let sign_in = Purpose::sign_in();
+
+        assert_ne!(hasher().link(&sign_in, &token), other.link(&sign_in, &token));
+        assert_eq!(hasher().link(&sign_in, &token), hasher().link(&sign_in, &token));
+        assert!(!hasher().link(&sign_in, &token).contains(token.expose()));
         assert_eq!(format!("{token:?}"), "LinkToken(redacted)");
         assert_eq!(format!("{:?}", hasher()), "Hasher(redacted)");
     }

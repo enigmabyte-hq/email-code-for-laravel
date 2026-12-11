@@ -131,6 +131,18 @@ async fn racing_requests_get_no_extra_guesses_and_one_redemption() {
                     .all(|answer| answer == "accepted" || answer == "rejected")
             );
 
+            // Emails requested at once for one address leave one open link: the newest challenge's.
+            let email = Email::parse(&format!("same-address-{round}@example.test")).unwrap();
+            let challenges = all((0..RACERS).map(|_| sent(&codes, &email))).await;
+            let mut shown = 0;
+            let mut accepted = 0;
+            for challenge in &challenges {
+                let link = challenge.link.as_ref().unwrap().expose();
+                shown += usize::from(codes.link_email(link, &sign_in).await.unwrap().is_some());
+                accepted += usize::from(app.post(LINK_ROUTE.replace("{token}", link)).await.text() == "accepted");
+            }
+            assert_eq!((shown, accepted), (1, 1), "round {round}");
+
             // Many wrong guesses at once are all counted, and no more are let through than allowed.
             let email = Email::parse(&format!("guesses-{round}@example.test")).unwrap();
             let challenge = sent(&codes, &email).await;

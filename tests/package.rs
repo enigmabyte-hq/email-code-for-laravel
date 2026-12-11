@@ -241,6 +241,85 @@ async fn a_link_signs_in_once_and_closes_the_code() -> laravel::Result<()> {
     .await
 }
 
+/// A link is found by a keyed hash of its token and the purpose it was sent for, so it is good
+/// for that purpose alone, whatever the row's `purpose` column is made to say.
+#[laravel::test]
+async fn a_link_is_only_good_for_the_purpose_it_was_sent_for() -> laravel::Result<()> {
+    let app = configure().with_env("EMAIL_CODE_LINKS", "true").create();
+
+    app.scope(async || {
+        let codes = app.resolve::<EmailCodes>().await;
+        let sign_in = Purpose::sign_in();
+        let link = send(&codes, &ada()).await.link.expect("links are on");
+
+        assert_eq!(codes.link_email(link.expose(), &DELETING).await?, None);
+        assert_eq!(common::post_link(&app, &codes, &DELETING, link.expose()).await, None);
+        assert_eq!(codes.link_email(link.expose(), &sign_in).await?, Some(ada()));
+
+        db::table("email_code_challenges")
+            .update(db::values! { purpose: DELETING.as_str() })
+            .await?;
+        for purpose in [DELETING, sign_in] {
+            assert_eq!(codes.link_email(link.expose(), &purpose).await?, None);
+            assert_eq!(common::post_link(&app, &codes, &purpose, link.expose()).await, None);
+        }
+
+        db::table("email_code_challenges")
+            .update(db::values! { purpose: sign_in.as_str() })
+            .await?;
+        assert_eq!(
+            common::post_link(&app, &codes, &sign_in, link.expose()).await,
+            Some((ada(), sign_in))
+        );
+
+        Ok(())
+    })
+    .await
+}
+
+/// Only the newest challenge's link is open. Two emails requested at the same moment can each
+/// be saved without closing the other, which is the state this test puts the table in: the
+/// earlier link is then neither shown nor redeemed, and the newer one works.
+#[laravel::test]
+async fn only_the_newest_challenges_link_is_open() -> laravel::Result<()> {
+    let app = configure()
+        .with_envs([("EMAIL_CODE_LINKS", "true"), ("EMAIL_CODE_SEND_COOLDOWN", "0")])
+        .create();
+
+    app.scope(async || {
+        let codes = app.resolve::<EmailCodes>().await;
+        let sign_in = Purpose::sign_in();
+        let earlier = send(&codes, &ada()).await.link.expect("links are on");
+        let saved: Option<String> = db::table("email_code_challenges").value("link_hash").await?.flatten();
+        let saved = saved.expect("the link's hash is stored");
+        let grace = Email::parse("grace@example.test").unwrap();
+        let unrelated = send(&codes, &grace).await.link.expect("links are on");
+        let newer = send(&codes, &ada()).await.link.expect("links are on");
+
+        // As if the newer email had been saved without seeing the earlier one.
+        db::table("email_code_challenges")
+            .filter(db::col("email").eq("ada@example.test") & db::col("link_hash").is_null())
+            .update(db::values! { link_hash: saved.as_str() })
+            .await?;
+
+        assert_eq!(codes.link_email(earlier.expose(), &sign_in).await?, None);
+        assert_eq!(common::post_link(&app, &codes, &sign_in, earlier.expose()).await, None);
+        assert_eq!(codes.link_email(newer.expose(), &sign_in).await?, Some(ada()));
+        assert_eq!(
+            common::post_link(&app, &codes, &sign_in, newer.expose()).await,
+            Some((ada(), sign_in))
+        );
+        // Another address's newer challenge doesn't close this one's, and the other way round.
+        assert_eq!(
+            common::post_link(&app, &codes, &sign_in, unrelated.expose()).await,
+            Some((grace, sign_in))
+        );
+
+        Ok(())
+    })
+    .await
+}
+
 #[laravel::test]
 async fn the_code_and_link_can_each_work_once() -> laravel::Result<()> {
     let app = configure()
@@ -311,6 +390,46 @@ async fn guessable_settings_stop_the_application_from_booting() {
         .to_string();
 
     assert!(error.contains("the code can be guessed"), "{error}");
+}
+
+/// The limits count too: six characters are enough for the wrong codes the default limits allow
+/// an address in a day, and not for what a much higher send limit allows with the daily limit off.
+#[laravel::test]
+async fn limits_that_allow_too_many_wrong_codes_a_day_stop_the_application_from_booting() {
+    let boot = async |sends_per_hour: &str| {
+        configure()
+            .with_envs([
+                ("EMAIL_CODE_SENDS_PER_HOUR", sends_per_hour),
+                ("EMAIL_CODE_WRONG_CODES_PER_DAY", "0"),
+            ])
+            .create()
+            .boot()
+            .await
+    };
+
+    boot("5").await.expect("the default send limit boots");
+    let error = boot("100000").await.expect_err("booting should fail").to_string();
+
+    assert!(error.contains("about 12000000 wrong codes a day"), "{error}");
+    assert!(error.contains("EMAIL_CODE_LENGTH to at least 9"), "{error}");
+}
+
+#[laravel::test]
+async fn limits_that_allow_too_many_wrong_codes_a_day_for_one_purpose_stop_the_application_from_booting() {
+    let error = configure()
+        .with_config(|config, _| {
+            let mut limits = Limits::DEFAULT;
+            limits.wrong_codes_per_day = 1_000;
+            limits.sends_per_hour = 0;
+            config.section_mut::<EmailCodeConfig>().purpose(DELETING).limits = Some(limits);
+        })
+        .create()
+        .boot()
+        .await
+        .expect_err("booting should fail")
+        .to_string();
+
+    assert!(error.contains("about 1000 wrong codes a day"), "{error}");
 }
 
 const DELETING: Purpose = Purpose::from_static("delete-account");
@@ -560,6 +679,64 @@ async fn an_application_can_let_code_checks_join_its_transactions() -> laravel::
         Ok(())
     })
     .await
+}
+
+/// A link is redeemed in a transaction of the crate's own too, so that a link that was accepted
+/// stays used whatever the caller does next. Inside a transaction of the caller's it isn't looked
+/// at, whether it is the link that was sent, another one, or not shaped like one.
+#[laravel::test]
+async fn a_link_is_not_redeemed_inside_the_callers_transaction() {
+    let app = configure().with_env("EMAIL_CODE_LINKS", "true").create();
+
+    app.scope(async || {
+        let codes = app.resolve::<EmailCodes>().await;
+        let sign_in = Purpose::sign_in();
+        let challenge = send(&codes, &ada()).await;
+        let link = challenge.link.expect("links are on");
+
+        for token in [link.expose(), &"a".repeat(43), "short"] {
+            assert_eq!(
+                common::post_link_in_transaction(&app, &codes, &sign_in, token).await,
+                "not-checked",
+                "{}",
+                token.len()
+            );
+        }
+
+        assert_eq!(
+            common::post_link(&app, &codes, &sign_in, link.expose()).await,
+            Some((ada(), sign_in))
+        );
+    })
+    .await;
+}
+
+#[laravel::test]
+async fn an_application_can_let_links_join_its_transactions() {
+    let app = configure()
+        .with_envs([("EMAIL_CODE_LINKS", "true"), ("EMAIL_CODE_JOIN_TRANSACTIONS", "true")])
+        .create();
+
+    app.scope(async || {
+        let codes = app.resolve::<EmailCodes>().await;
+        let sign_in = Purpose::sign_in();
+        let challenge = send(&codes, &ada()).await;
+        let link = challenge.link.expect("links are on");
+
+        assert_eq!(
+            common::post_link_in_transaction(&app, &codes, &sign_in, &"a".repeat(43)).await,
+            "rejected Wrong"
+        );
+        assert_eq!(
+            common::post_link_in_transaction(&app, &codes, &sign_in, link.expose()).await,
+            "accepted ada@example.test sign-in"
+        );
+        assert_eq!(
+            common::post_link_in_transaction(&app, &codes, &sign_in, link.expose()).await,
+            "rejected Wrong"
+        );
+    })
+    .await;
 }
 
 /// The refusal comes before anything else, so it is the same for an address that is out of

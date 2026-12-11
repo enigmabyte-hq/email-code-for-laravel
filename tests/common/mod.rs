@@ -65,13 +65,16 @@ pub fn configure() -> ApplicationBuilder {
                 // names the address, and the page's button posts to the same address.
                 route.get(LINK_ROUTE, show_link);
                 route.post_link(LINK_ROUTE, redeem_link);
+                route.post_link(LINK_IN_TRANSACTION_ROUTE, redeem_link_in_transaction);
             });
         })
         .refresh_database()
 }
 
 const LINK_ROUTE: &str = "/model/link/{purpose}/{token}";
+const LINK_IN_TRANSACTION_ROUTE: &str = "/model/link-in-transaction/{purpose}/{token}";
 const CONFIRM_PAGE: &str = "confirm";
+const NOT_CHECKED: &str = "not-checked";
 
 /// The service under the settings the model is playing, for the link route to redeem with.
 #[derive(Default)]
@@ -106,6 +109,36 @@ async fn redeem_link(
         Verdict::Accepted { email, purpose } => format!("accepted {} {}", email.as_str(), purpose.as_str()),
         Verdict::Rejected(reason) => format!("rejected {reason:?}"),
     })
+}
+
+/// Redeems a link inside a database transaction the handler opened and then commits. Answers
+/// `not-checked` when the service refuses to look at the link there.
+async fn redeem_link_in_transaction(
+    link: SubmittedLink,
+    Params(mut parameters): Params<BTreeMap<String, String>>,
+    playing: Inject<Playing>,
+) -> laravel::Result<String> {
+    let codes = playing.0.lock().unwrap().clone().expect("a model is playing");
+    let purpose = purpose_named(&parameters.remove("purpose").unwrap_or_default());
+
+    match Box::pin(db::transaction(async |_| codes.verify_link(&link, &purpose).await)).await {
+        Ok(Verdict::Accepted { email, purpose }) => Ok(format!("accepted {} {}", email.as_str(), purpose.as_str())),
+        Ok(Verdict::Rejected(reason)) => Ok(format!("rejected {reason:?}")),
+        Err(error) if error.to_string().contains("EMAIL_CODE_JOIN_TRANSACTIONS") => Ok(NOT_CHECKED.to_owned()),
+        Err(error) => Err(error),
+    }
+}
+
+/// Posts a link to the route that redeems it inside a transaction of the handler's own, under
+/// `codes`' settings, and returns what the route answered: `accepted` with the address and
+/// purpose, `rejected Wrong`, or `not-checked`.
+pub async fn post_link_in_transaction(app: &Application, codes: &EmailCodes, purpose: &Purpose, token: &str) -> String {
+    *app.resolve::<Playing>().await.0.lock().unwrap() = Some(codes.clone());
+    let uri = LINK_IN_TRANSACTION_ROUTE
+        .replace("{purpose}", purpose.as_str())
+        .replace("{token}", token);
+
+    app.post(uri).await.text()
 }
 
 /// The purpose a test's URL or generated case names. An application's purposes are fixed in its
@@ -167,6 +200,9 @@ type Slot = (usize, usize);
 #[derive(Clone, Debug)]
 pub enum Step {
     Issue(Slot),
+    /// Ask for an email at the same moment as the one before it: the new challenge is saved
+    /// without closing the earlier one's link.
+    RacingIssue(Slot),
     /// Type the code from the newest email.
     RightCode(Slot),
     /// Type a code that differs from the newest email's in one character.
@@ -188,6 +224,12 @@ pub enum Step {
     },
     /// Open the newest email's link.
     RightLink(Slot),
+    /// Open the newest email's link, or one that was never issued, on a route whose handler
+    /// redeems it inside a database transaction that it opened and then commits.
+    LinkInTransaction {
+        slot: Slot,
+        right: bool,
+    },
     /// Open the link from an earlier email.
     OlderLink(Slot),
     /// Open a link that was never issued.
@@ -216,6 +258,7 @@ fn slot() -> impl Strategy<Value = Slot> {
 pub fn steps() -> impl Strategy<Value = Vec<Step>> {
     let step = prop_oneof![
         4 => slot().prop_map(Step::Issue),
+        2 => slot().prop_map(Step::RacingIssue),
         3 => slot().prop_map(Step::RightCode),
         4 => slot().prop_map(Step::WrongCode),
         1 => slot().prop_map(Step::Gibberish),
@@ -223,6 +266,7 @@ pub fn steps() -> impl Strategy<Value = Vec<Step>> {
         1 => slot().prop_map(Step::OlderCode),
         1 => (slot(), slot()).prop_map(|(at, from)| Step::SomeoneElsesCode { at, from }),
         2 => slot().prop_map(Step::RightLink),
+        2 => (slot(), any::<bool>()).prop_map(|(slot, right)| Step::LinkInTransaction { slot, right }),
         1 => slot().prop_map(Step::OlderLink),
         1 => Just(Step::UnknownLink),
         2 => (slot(), any::<bool>(), any::<bool>()).prop_map(|(slot, older, elsewhere)| Step::ShowLink { slot, older, elsewhere }),
@@ -270,18 +314,25 @@ fn limits((_, ttl, _, _, wrong_codes_per_day): Dials) -> Limits {
     .checked()
 }
 
+/// Characters in a code. With the daily wrong-code cap off, the send limit that no case reaches
+/// allows so many wrong codes a day that six characters would be refused.
+fn code_length((.., wrong_codes_per_day): Dials) -> usize {
+    if wrong_codes_per_day == 0 { 8 } else { 6 }
+}
+
 /// Settings to play under. The send limits are out of reach: they belong to the framework's rate
 /// limiter, and `tests/package.rs` checks that they are applied. The daily wrong-code cap is
 /// usually on and low, so the steps run into it, and the model restates how the rate limiter
 /// spends and returns it. Sometimes it is off, with an hourly send limit no case reaches, since
-/// one of the two must be on. Code checks may or may not join a transaction the caller opened.
+/// one of the two must be on. Code and link checks may or may not join a transaction the caller
+/// opened.
 /// Half the time the second purpose has settings of its own.
 pub fn settings() -> impl Strategy<Value = Settings> {
     (dials(), prop::option::of(dials()), any::<bool>()).prop_map(|(application, second_purpose, join_transactions)| {
         let in_force = |dials: Dials| {
             let (max_attempts, _, links, each_secret_once, _) = dials;
             let mut config = EmailCodeConfig::default();
-            config.code_length = 6;
+            config.code_length = code_length(dials);
             email_code_for_laravel::DEFAULT_ALPHABET.clone_into(&mut config.alphabet);
             config.max_attempts = max_attempts;
             config.links = links;
@@ -299,7 +350,7 @@ pub fn settings() -> impl Strategy<Value = Settings> {
             let own = registered.purpose(FIXED_PURPOSES[1]);
             own.rules = Some(CodeRules {
                 alphabet: email_code_for_laravel::DEFAULT_ALPHABET,
-                code_length: 6,
+                code_length: code_length(dials),
                 max_attempts,
             });
             own.limits = Some(limits(dials));
@@ -328,7 +379,7 @@ enum Outcome {
     Refused,
     /// The page with the button, naming the address of this slot when the link was open.
     Showed(Option<usize>),
-    /// The code was not looked at, and the caller got an error.
+    /// The code or link was not looked at, and the caller got an error.
     NotChecked,
 }
 
@@ -521,6 +572,18 @@ fn address(slot: Slot) -> (Email, Purpose) {
     (Email::parse(EMAILS[slot.0]).unwrap(), FIXED_PURPOSES[slot.1])
 }
 
+/// The newest challenge for an address and purpose that still has an open link: its id and the
+/// link's stored hash.
+async fn newest_link_hash(email: &Email, purpose: &Purpose) -> laravel::Result<Option<(i64, String)>> {
+    let newest = db::table("email_code_challenges")
+        .filter(db::col("email").eq(email.as_str()) & db::col("purpose").eq(purpose.as_str()))
+        .order_by(db::col("id").desc());
+    let id: Option<i64> = newest.clone().value("id").await?;
+    let link_hash: Option<String> = newest.value("link_hash").await?.flatten();
+
+    Ok(id.zip(link_hash))
+}
+
 /// A code one character away from `code`, or a fixed code when there is none to be near.
 fn near_miss(code: Option<&str>, settings: &EmailCodeConfig) -> String {
     let Some(code) = code else { return "AAAAAA".to_owned() };
@@ -543,6 +606,7 @@ fn answered(status: u16, body: &str) -> Result<Outcome, String> {
             PURPOSES.iter().position(|known| known == purpose).unwrap(),
         ))),
         (200, ["rejected", "Wrong"]) => Ok(Outcome::Rejected(Rejection::Wrong)),
+        (200, [NOT_CHECKED]) => Ok(Outcome::NotChecked),
         _ => Err(format!("the link route answered {status}: {body}")),
     }
 }
@@ -609,10 +673,22 @@ pub async fn play(
         };
 
         let (expected, actual) = match step {
-            Step::Issue(slot) => {
+            Step::Issue(slot) | Step::RacingIssue(slot) => {
                 let settings = &in_force[slot.1];
                 let (email, purpose) = address(*slot);
+                let earlier = match step {
+                    Step::RacingIssue(_) => newest_link_hash(&email, &purpose).await.map_err(failed)?,
+                    _ => None,
+                };
                 let issued = codes.issue(&email, &purpose).await.map_err(failed)?;
+                // The model is told nothing of this: an earlier link stays closed all the same.
+                if let (Issue::Sent(_), Some((id, link_hash))) = (&issued, earlier) {
+                    db::table("email_code_challenges")
+                        .filter(db::col("id").eq(id))
+                        .update(db::values! { link_hash: link_hash })
+                        .await
+                        .map_err(failed)?;
+                }
                 // With the send limits out of reach, only an address out of wrong codes is sent nothing.
                 let expected = if model.may_guess(*slot, now_exactly) {
                     Outcome::Sent
@@ -685,6 +761,25 @@ pub async fn play(
                     .get(slot)
                     .and_then(|inbox| inbox.newest.as_ref()?.link.clone());
                 opened_link(&mut model, slot.1, link.unwrap_or("f".repeat(43))).await?
+            }
+            Step::LinkInTransaction { slot, right } => {
+                let newest = model
+                    .inboxes
+                    .get(slot)
+                    .and_then(|inbox| inbox.newest.as_ref()?.link.clone());
+                let token = newest.filter(|_| *right).unwrap_or("9".repeat(43));
+                let uri = LINK_IN_TRANSACTION_ROUTE
+                    .replace("{purpose}", PURPOSES[slot.1])
+                    .replace("{token}", &token);
+                let response = app.post(uri).await;
+                let actual = answered(response.status().as_u16(), &response.text())?;
+
+                if in_force[0].join_transactions {
+                    (model.open_link(now, &token, slot.1), actual)
+                } else {
+                    // The model is left alone: a link that was refused must stay open.
+                    (Outcome::NotChecked, actual)
+                }
             }
             Step::OlderLink(slot) => {
                 let link = model

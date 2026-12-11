@@ -124,6 +124,7 @@ impl Verdict {
 #[derive(db::FromRow)]
 struct Row {
     id: i64,
+    recipient: String,
     email: String,
     code_hash: Option<String>,
     attempts: i64,
@@ -145,9 +146,23 @@ async fn claim(rows: impl db::IntoCondition) -> laravel::Result<()> {
     Ok(())
 }
 
-/// The challenge whose link has this hash, while the link is open for this purpose.
-fn open_link(link_hash: &str, purpose: &Purpose, now: i64) -> db::Condition {
+/// The challenge whose link has this hash, while the link is open for this purpose. The hash is
+/// of the token and the purpose, so it alone tells a link for one purpose from a link for another
+/// whatever way the database compares the `purpose` column.
+fn link_is_open(link_hash: &str, purpose: &Purpose, now: i64) -> db::Condition {
     col("link_hash").eq(link_hash) & col("purpose").eq(purpose.as_str()) & col("expires_at").gt(now)
+}
+
+/// Whether a newer challenge was sent to the same address for the same purpose. Sending closes
+/// the earlier challenges it can see, and two sends at the same moment can't see each other's, so
+/// a link is also checked to be its address's newest when it is shown or redeemed.
+async fn replaced(row: &Row) -> laravel::Result<bool> {
+    let newer = db::table(TABLE)
+        .filter(col("recipient").eq(row.recipient.as_str()) & col("id").gt(row.id))
+        .count()
+        .await?;
+
+    Ok(newer > 0)
 }
 
 /// An address read back from the table, which only ever holds parsed ones.
@@ -155,22 +170,25 @@ fn stored_email(email: &str) -> laravel::Result<Email> {
     Email::parse(email).map_err(|_| laravel::abort_with(500, format!("{TABLE} holds an unusable email")))
 }
 
-/// The error for a code checked inside a transaction the caller opened, when the settings don't
-/// allow it.
-fn inside_a_transaction() -> laravel::Error {
+/// The error for a code or link checked inside a transaction the caller opened, when the settings
+/// don't allow it.
+fn inside_a_transaction(method: &str) -> laravel::Error {
     laravel::abort_with(
         500,
-        "email-code-for-laravel: verify_code was called inside a database transaction. Call it outside the \
-         transaction, or set EMAIL_CODE_JOIN_TRANSACTIONS=true if the transaction always commits after a \
-         rejected code.",
+        format!(
+            "email-code-for-laravel: {method} was called inside a database transaction. Call it outside the \
+             transaction, or set EMAIL_CODE_JOIN_TRANSACTIONS=true to let it join one. What it writes is then \
+             kept only if that transaction commits."
+        ),
     )
 }
 
 /// Issues and redeems challenges in the application's database, on the application's clock.
 ///
-/// Queries run on whichever connection is the default where you call a method. Sending and links
-/// join a transaction that is open there. [`verify_code`](Self::verify_code) returns an error
-/// inside one, unless [`join_transactions`](EmailCodeConfig::join_transactions) is on.
+/// Queries run on whichever connection is the default where you call a method. Sending joins a
+/// transaction that is open there. [`verify_code`](Self::verify_code) and
+/// [`verify_link`](Self::verify_link) return an error inside one, unless
+/// [`join_transactions`](EmailCodeConfig::join_transactions) is on.
 #[derive(Clone, Debug)]
 pub struct EmailCodes {
     config: EmailCodeConfig,
@@ -208,7 +226,7 @@ impl EmailCodes {
         let code = Code::generate(config);
         let link = config.links.then(LinkToken::generate);
         let code_hash = self.hasher.code(email, purpose, &code);
-        let link_hash = link.as_ref().map(|link| self.hasher.link(link));
+        let link_hash = link.as_ref().map(|link| self.hasher.link(purpose, link));
         let recipient = self.hasher.recipient(email, purpose);
         let expires_at = laravel::now().timestamp().as_second() + i64::from(config.ttl);
 
@@ -254,7 +272,8 @@ impl EmailCodes {
     /// caller opened, such as in a `db::transaction` closure. Call it outside the transaction, or
     /// turn on [`join_transactions`](EmailCodeConfig::join_transactions)
     /// (`EMAIL_CODE_JOIN_TRANSACTIONS=true`) if that transaction always commits after a rejected
-    /// code. Also fails when the database or the cache store does.
+    /// code: a wrong code is counted only if it does. Also fails when the database or the cache
+    /// store does.
     pub async fn verify_code(&self, email: &Email, purpose: &Purpose, input: &str) -> laravel::Result<Verdict> {
         let config = &self.config.for_purpose(purpose);
         let now = laravel::now().timestamp().as_second();
@@ -267,7 +286,7 @@ impl EmailCodes {
 
         let rejection = db::transaction_with_attempts(config.transaction_attempts, async |tx| {
             if tx.level() > 1 && !config.join_transactions {
-                return Err(inside_a_transaction());
+                return Err(inside_a_transaction("verify_code"));
             }
             if let Some((key, limit)) = &wrong_codes
                 && rate_limit::check(key, *limit).await?.is_err()
@@ -350,30 +369,43 @@ impl EmailCodes {
     }
 
     /// Redeems a magic-link token sent for `purpose`. A link sent for another purpose is rejected
-    /// as [`Rejection::Wrong`] and stays usable where it belongs. The verdict names the address the
+    /// as [`Rejection::Wrong`] and stays usable where it belongs. So is a link that a newer email
+    /// to the address replaced: only the newest challenge's link is open. The verdict names the address the
     /// link was sent to.
     ///
     /// It takes a [`SubmittedLink`], which a handler is only given on a route registered with
     /// [`LinkRoutes::post_link`](crate::LinkRoutes::post_link). The `GET` the email links to must
     /// not redeem anything: mail scanners and browsers follow links on their own and would spend
     /// it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error, and looks at nothing, when it is called inside a database transaction the
+    /// caller opened, as [`verify_code`](Self::verify_code) does. With
+    /// [`join_transactions`](EmailCodeConfig::join_transactions) on it joins that transaction, and
+    /// the link is used up only if the transaction commits. Also fails when the database does.
     pub async fn verify_link(&self, link: &SubmittedLink, purpose: &Purpose) -> laravel::Result<Verdict> {
-        let Some(token) = LinkToken::from_input(link.token()) else {
-            return Ok(Verdict::Rejected(Rejection::Wrong));
-        };
-        let link_hash = self.hasher.link(&token);
+        let link_hash = LinkToken::from_input(link.token()).map(|token| self.hasher.link(purpose, &token));
         let now = laravel::now().timestamp().as_second();
         let config = &self.config.for_purpose(purpose);
 
-        let redeemed = db::transaction_with_attempts(config.transaction_attempts, async |_| {
+        let redeemed = db::transaction_with_attempts(config.transaction_attempts, async |tx| {
+            if tx.level() > 1 && !config.join_transactions {
+                return Err(inside_a_transaction("verify_link"));
+            }
+            let Some(link_hash) = &link_hash else { return Ok(None) };
+
             claim(col("link_hash").eq(link_hash.as_str())).await?;
             let open: Option<Row> = db::table(TABLE)
-                .filter(open_link(&link_hash, purpose, now))
+                .filter(link_is_open(link_hash, purpose, now))
                 .lock_for_update()
                 .first()
                 .await?;
 
             let Some(row) = open else { return Ok(None) };
+            if replaced(&row).await? {
+                return Ok(None);
+            }
             let challenge = db::table(TABLE).filter(col("id").eq(row.id));
 
             if config.each_secret_once {
@@ -399,22 +431,25 @@ impl EmailCodes {
     }
 
     /// The address an unused, unexpired link for `purpose` was sent to, without using it up.
-    /// `None` for any other token.
+    /// `None` for any other token, and for a link that a newer email to the address replaced.
     ///
     /// For the page the email links to, as in "Sign in as ada@example.com?".
     pub async fn link_email(&self, token: &str, purpose: &Purpose) -> laravel::Result<Option<Email>> {
         let Some(token) = LinkToken::from_input(token) else {
             return Ok(None);
         };
-        let link_hash = self.hasher.link(&token);
+        let link_hash = self.hasher.link(purpose, &token);
         let now = laravel::now().timestamp().as_second();
 
         let open: Option<Row> = db::table(TABLE)
-            .filter(open_link(&link_hash, purpose, now))
+            .filter(link_is_open(&link_hash, purpose, now))
             .first()
             .await?;
 
-        open.map(|row| stored_email(&row.email)).transpose()
+        match open {
+            Some(row) if !replaced(&row).await? => stored_email(&row.email).map(Some),
+            _ => Ok(None),
+        }
     }
 
     /// Deletes challenges that have expired, and returns how many.

@@ -324,6 +324,66 @@ fn verified_is(verified: &VerifiedEmail, email: &Email) {
     assert_eq!(verified.clone().into_email(), *email);
 }
 
+/// Two purposes a database might compare as equal: the same name with its hyphens and
+/// underscores swapped, removed or doubled, or with a character more.
+fn similar_purposes() -> impl Strategy<Value = (String, String)> {
+    ("[a-z0-9]{1,8}([_-][a-z0-9]{1,8}){1,3}", 0_usize..5).prop_map(|(name, change)| {
+        let similar = match change {
+            0 => name.replace('-', "_"),
+            1 => name.replace('_', "-"),
+            2 => name.replace(['-', '_'], ""),
+            3 => name.replace('-', "--").replace('_', "__"),
+            _ => format!("{name}-"),
+        };
+
+        (name, similar)
+    })
+}
+
+/// A link sent for one purpose is neither shown nor redeemed for a purpose with a similar name,
+/// on any database, and stays good for its own.
+#[laravel::test]
+async fn a_link_is_never_good_for_a_similarly_named_purpose() {
+    let app = unthrottled().with_env("EMAIL_CODE_LINKS", "true").create();
+    let mut runner = runner();
+    let inputs = similar_purposes();
+    let email = Email::parse("ada@example.test").unwrap();
+
+    app.scope(async || {
+        let codes = app.resolve::<EmailCodes>().await;
+
+        let mut distinct = 0;
+        for _ in 0..cases() {
+            let (name, similar) = inputs.new_tree(&mut runner).unwrap().current();
+            if name == similar {
+                continue;
+            }
+            distinct += 1;
+            let (purpose, similar) = (common::purpose_named(&name), common::purpose_named(&similar));
+
+            let link = sent(&codes, &email, &purpose).await.link.expect("links are on");
+            // The similar purpose has an open link of its own, which must not be mistaken either.
+            let other = sent(&codes, &email, &similar).await.link.expect("links are on");
+
+            for (link, wrong, right) in [(&link, similar, purpose), (&other, purpose, similar)] {
+                assert_eq!(codes.link_email(link.expose(), &wrong).await.unwrap(), None);
+                assert_eq!(common::post_link(&app, &codes, &wrong, link.expose()).await, None);
+                assert_eq!(
+                    codes.link_email(link.expose(), &right).await.unwrap(),
+                    Some(email.clone())
+                );
+                assert_eq!(
+                    common::post_link(&app, &codes, &right, link.expose()).await,
+                    Some((email.clone(), right))
+                );
+            }
+        }
+
+        assert!(distinct > cases() / 2, "only {distinct} pairs of purposes differed");
+    })
+    .await;
+}
+
 /// What goes into the table comes back unchanged on every database: addresses of any length with
 /// domains in any script, and expiry times anywhere a clock could be.
 #[laravel::test]
