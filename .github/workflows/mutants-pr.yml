@@ -1,0 +1,22 @@
+# Mutation testing of the lines a pull request changes, on every database the crate supports.
+# A pull request that changes no Rust code runs no mutants. The full run, before a release, is
+# mutants.yml. The job lives in enigmabyte-hq/.github.
+name: Mutation testing (changed lines)
+
+on:
+    pull_request:
+
+permissions:
+    contents: read
+
+concurrency:
+    group: ${{ github.workflow }}-${{ github.ref }}
+    cancel-in-progress: true
+
+jobs:
+    mutants:
+        uses: enigmabyte-hq/.github/.github/workflows/rust-crate-mutants.yml@0a5b4c336c12d9236fe4158b8f5259208de70694 # main
+        with:
+            rust-version: '1.100.1' # keep in step with ci.yml
+            changed-only: true
+            shards: 4 # the most runners per database for a big pull request
