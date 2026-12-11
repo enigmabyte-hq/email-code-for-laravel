@@ -17,7 +17,7 @@ permissions:
 
 jobs:
     mutants:
-        uses: enigmabyte-hq/.github/.github/workflows/rust-crate-mutants.yml@61817f2cf9402b7b612c8f54c79aac70aa3562dd # main
+        uses: enigmabyte-hq/.github/.github/workflows/rust-crate-mutants.yml@5db60266edb66b8a50a9cd511a25936b85221721 # main
         with:
             rust-version: '1.100.1' # keep in step with ci.yml
             shards: 4 # split the run across four runners
