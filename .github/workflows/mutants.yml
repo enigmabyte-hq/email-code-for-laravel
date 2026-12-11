@@ -18,7 +18,7 @@ permissions:
 
 jobs:
     mutants:
-        uses: enigmabyte-hq/.github/.github/workflows/rust-crate-mutants.yml@bab2a7f64d0eb4a8389ec3a8c752dade9d86e787 # main
+        uses: enigmabyte-hq/.github/.github/workflows/rust-crate-mutants.yml@ce4ae94b4d6e85a7987527be23aa43465cbc93fe # main
         with:
             rust-version: '1.100.1' # keep in step with ci.yml
             shards: 4 # per database; it runs on SQLite, PostgreSQL, MySQL and MariaDB
