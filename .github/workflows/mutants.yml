@@ -1,8 +1,9 @@
 # Mutation testing: changes the code one small piece at a time and expects a test to fail each
 # time, so a security check can't be weakened without the suite noticing.
 #
-# It is too slow to run on every push, even split across four runners per database. Start it by hand from the
-# Actions tab, on main, before running the Release workflow. The job lives in enigmabyte-hq/.github.
+# It is too slow to run on every push, even split across four runners per database. Start it by
+# hand from the Actions tab, on main, before running the Release workflow. The job lives in
+# enigmabyte-hq/.github.
 #
 # It installs a third-party tool, so it is kept out of the release workflow entirely. That
 # workflow only checks that a run of this one passed on the commit being released, and refuses
