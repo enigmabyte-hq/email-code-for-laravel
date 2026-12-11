@@ -2,7 +2,7 @@
 
 use laravel::config::Config;
 use laravel::crypt::Encrypter;
-use laravel::db::{self, col, values};
+use laravel::db::{self, Driver, col, values};
 use laravel::prelude::*;
 use laravel::rate_limit::{self, Limit, TooManyAttempts};
 use laravel::time::Timestamp;
@@ -132,18 +132,20 @@ struct Row {
     expires_at: i64,
 }
 
-/// Makes the transaction wait its turn for the matching rows by writing to them first.
+/// The newest matching row, locked for the rest of the transaction.
 ///
-/// `SELECT .. FOR UPDATE` alone isn't enough everywhere: SQLite has no row locks, and two of its
-/// transactions that both read and then write can't both go on, so one fails. A write that
-/// changes nothing takes SQLite's write lock up front, and a row lock on the other databases.
-async fn claim(rows: impl db::IntoCondition) -> laravel::Result<()> {
-    db::table(TABLE)
-        .filter(rows)
-        .update(values! { attempts: col("attempts") })
-        .await?;
+/// SQLite has no row locks, and two of its transactions that both read and then write can't both
+/// go on, so one fails. There a write that changes nothing takes the database's write lock first.
+async fn newest_locked(driver: Driver, rows: db::Condition) -> laravel::Result<Option<Row>> {
+    let matching = db::table(TABLE).filter(rows);
+    match driver {
+        Driver::Sqlite => {
+            matching.clone().update(values! { attempts: col("attempts") }).await?;
+        }
+        Driver::Postgres | Driver::MySql | Driver::MariaDb => {}
+    }
 
-    Ok(())
+    matching.order_by(col("id").desc()).lock_for_update().first().await
 }
 
 /// The challenge whose link has this hash, while the link is open for this purpose. The hash is
@@ -294,13 +296,7 @@ impl EmailCodes {
                 return Ok(Some(Rejection::LockedOut));
             }
 
-            claim(col("recipient").eq(recipient.as_str())).await?;
-            let newest: Option<Row> = db::table(TABLE)
-                .filter(col("recipient").eq(recipient.as_str()))
-                .order_by(col("id").desc())
-                .lock_for_update()
-                .first()
-                .await?;
+            let newest = newest_locked(tx.driver(), col("recipient").eq(recipient.as_str())).await?;
 
             let Some(row) = newest else {
                 return Ok(Some(Rejection::NoChallenge));
@@ -395,12 +391,7 @@ impl EmailCodes {
             }
             let Some(link_hash) = &link_hash else { return Ok(None) };
 
-            claim(col("link_hash").eq(link_hash.as_str())).await?;
-            let open: Option<Row> = db::table(TABLE)
-                .filter(link_is_open(link_hash, purpose, now))
-                .lock_for_update()
-                .first()
-                .await?;
+            let open = newest_locked(tx.driver(), link_is_open(link_hash, purpose, now)).await?;
 
             let Some(row) = open else { return Ok(None) };
             if replaced(&row).await? {
