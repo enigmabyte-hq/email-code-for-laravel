@@ -58,6 +58,7 @@ async fn the_service_agrees_with_the_model() {
         app.scope(async || {
             app.freeze_time();
             let codes = app.resolve::<EmailCodes>().await;
+            assert_eq!(codes.config(), &settings.registered);
 
             if let Err(disagreement) = common::play(&app, &codes, &settings.in_force, &steps).await {
                 panic!("case {case}: {disagreement}\nsettings: {settings:#?}\nsteps: {steps:#?}");
@@ -340,6 +341,7 @@ async fn links_return_the_exact_address_and_purpose_on_every_database() {
         let codes = app.resolve::<EmailCodes>().await;
 
         let mut parsed = 0;
+        let mut previous: Option<Email> = None;
         for _ in 0..cases() {
             let (local, domain, purpose, at) = inputs.new_tree(&mut runner).unwrap().current();
             let Ok(email) = Email::parse(&format!("{local}@{domain}")) else {
@@ -367,6 +369,10 @@ async fn links_return_the_exact_address_and_purpose_on_every_database() {
             };
             verified_is(&by_code, &email);
             assert_eq!(by_code, by_link);
+            if let Some(other) = previous.replace(email.clone()).filter(|other| *other != email) {
+                assert_ne!(by_code, other);
+                assert_ne!(other, by_code);
+            }
         }
 
         assert!(parsed > cases() / 2, "only {parsed} addresses parsed");
