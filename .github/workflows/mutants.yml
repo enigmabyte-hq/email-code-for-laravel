@@ -1,7 +1,7 @@
 # Mutation testing: changes the code one small piece at a time and expects a test to fail each
 # time, so a security check can't be weakened without the suite noticing.
 #
-# It is too slow to run on every push, even split across four runners. Start it by hand from the
+# It is too slow to run on every push, even split across four runners per database. Start it by hand from the
 # Actions tab, on main, before running the Release workflow. The job lives in enigmabyte-hq/.github.
 #
 # It installs a third-party tool, so it is kept out of the release workflow entirely. That
@@ -17,7 +17,7 @@ permissions:
 
 jobs:
     mutants:
-        uses: enigmabyte-hq/.github/.github/workflows/rust-crate-mutants.yml@5db60266edb66b8a50a9cd511a25936b85221721 # main
+        uses: enigmabyte-hq/.github/.github/workflows/rust-crate-mutants.yml@bab2a7f64d0eb4a8389ec3a8c752dade9d86e787 # main
         with:
             rust-version: '1.100.1' # keep in step with ci.yml
-            shards: 4 # split the run across four runners
+            shards: 4 # per database; it runs on SQLite, PostgreSQL, MySQL and MariaDB
