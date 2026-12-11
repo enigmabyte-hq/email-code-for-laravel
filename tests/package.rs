@@ -88,6 +88,25 @@ async fn a_code_is_only_good_for_its_own_address_and_purpose(app: Application) -
 }
 
 #[laravel::test(app = create)]
+async fn a_verified_address_equals_only_the_address_it_was_checked_for(app: Application) -> laravel::Result<()> {
+    let codes = app.resolve::<EmailCodes>().await;
+    let code = send(&codes, &ada()).await.code;
+    let Verdict::Accepted { email: verified, .. } =
+        codes.verify_code(&ada(), &Purpose::sign_in(), code.expose()).await?
+    else {
+        panic!("the code was rejected");
+    };
+    let grace = Email::parse("grace@example.test").unwrap();
+
+    assert_eq!(verified, ada());
+    assert_eq!(ada(), verified);
+    assert_ne!(verified, grace);
+    assert_ne!(grace, verified);
+
+    Ok(())
+}
+
+#[laravel::test(app = create)]
 async fn five_wrong_codes_burn_the_challenge(app: Application) -> laravel::Result<()> {
     let codes = app.resolve::<EmailCodes>().await;
     let sign_in = Purpose::sign_in();
@@ -431,6 +450,7 @@ async fn settings_can_be_overridden_in_the_application() {
     app.scope(async || {
         let codes = app.resolve::<EmailCodes>().await;
 
+        assert_eq!(codes.config().code_length, 8);
         assert_eq!(send(&codes, &ada()).await.code.expose().len(), 8);
     })
     .await;
