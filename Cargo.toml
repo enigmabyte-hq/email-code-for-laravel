@@ -1,6 +1,6 @@
 [package]
 name = "email-code-for-laravel"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.99"
 description = "Passwordless sign-in by emailed one-time code or magic link, for Laravel for Rust."
@@ -16,7 +16,7 @@ include = ["src/**", "database/migrations/**", "build.rs", "Cargo.toml", "README
 cargo-args = ["--features", "laravel-rust/database-sqlite"]
 
 [dependencies]
-laravel-rust = { version = "0.3", default-features = false, features = ["database"] }
+laravel-rust = { version = "0.4", default-features = false, features = ["database"] }
 # Laravel for Rust has no public keyed hash, so HMAC comes from the crates it uses itself.
 hmac = "0.13"
 # Already part of Laravel for Rust, whose mailer writes international domains the same way.
@@ -30,7 +30,7 @@ zeroize = { version = "1.8", features = ["derive"] }
 
 [dev-dependencies]
 # A package has no database driver of its own. The tests bring every driver, and choose by DATABASE_URL.
-laravel-rust = { version = "0.3", default-features = false, features = ["database-sqlite", "database-postgres", "database-mysql"] }
+laravel-rust = { version = "0.4", default-features = false, features = ["database-sqlite", "database-postgres", "database-mysql"] }
 proptest = "1"
 # Already part of Laravel for Rust. The tests read back what a code is written out as.
 serde_json = "1"
