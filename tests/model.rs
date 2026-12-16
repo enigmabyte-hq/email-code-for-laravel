@@ -60,7 +60,7 @@ async fn the_service_agrees_with_the_model() {
             let codes = app.resolve::<EmailCodes>().await;
             assert_eq!(codes.config(), &settings.registered);
 
-            if let Err(disagreement) = common::play(&app, &codes, &settings.in_force, &steps).await {
+            if let Err(disagreement) = Box::pin(common::play(&app, &codes, &settings.in_force, &steps)).await {
                 panic!("case {case}: {disagreement}\nsettings: {settings:#?}\nsteps: {steps:#?}");
             }
         })
