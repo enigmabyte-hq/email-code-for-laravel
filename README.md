@@ -39,7 +39,7 @@ Your application keeps the parts that are specific to it: the pages, the email, 
 
 ## Installation
 
-Requires Rust 1.99 and Laravel for Rust 0.4. It works on every database Laravel does: PostgreSQL, MySQL, MariaDB and SQLite.
+Requires Rust 1.99 and Laravel for Rust 0.5. It works on every database Laravel does: PostgreSQL, MySQL, MariaDB and SQLite.
 
 ```shell
 cargo add email-code-for-laravel
