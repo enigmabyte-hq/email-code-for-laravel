@@ -1,9 +1,11 @@
-# Keeps the pinned action commits and the locked crates current, through pull requests that CI checks.
+# Keeps the pinned action commits (and their version comments) current, in one pull request a day.
+# Crates and npm packages are updated by the project's own daily pull request instead: Laravel's
+# packages wait 3 days and everything else 7, and Dependabot takes one cooldown per ecosystem.
 version: 2
 updates:
     - package-ecosystem: github-actions
       directory: /
-      schedule: { interval: weekly }
-    - package-ecosystem: cargo
-      directory: /
-      schedule: { interval: weekly }
+      schedule: { interval: daily }
+      cooldown: { default-days: 7 }
+      groups:
+          actions: { patterns: ['*'] }
