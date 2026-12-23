@@ -2,7 +2,17 @@
 
 What changed in each release, and what an application has to change to move to it.
 
-## 0.4.0 (unreleased)
+## 0.5.0 (unreleased)
+
+### Changed
+
+- Built on Laravel for Rust 0.5.
+
+### Upgrading from 0.4
+
+- Move the application to Laravel for Rust 0.5 (`laravel-rust = "0.5"`) and follow its upgrade guide. Nothing in this crate's API changed.
+
+## 0.4.0 (2026-12-16)
 
 ### Changed
 
