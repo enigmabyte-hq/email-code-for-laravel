@@ -460,6 +460,7 @@ async fn a_purpose_can_have_settings_of_its_own() -> laravel::Result<()> {
         })
         .create();
 
+    app.freeze_time();
     app.scope(async || {
         let codes = app.resolve::<EmailCodes>().await;
         let now = common::seconds_now();
